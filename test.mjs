@@ -16,6 +16,7 @@
 // (server.js only connects when run directly).
 process.env.ATLASSIAN_USER_EMAIL ||= "test@example.com";
 process.env.ATLASSIAN_API_TOKEN ||= "dummy-token";
+process.env.BITBUCKET_PROTECTED_BRANCHES = "qa, preview-*"; // a team's own names, on top of the common ones
 
 const {
   isWriteAllowed,
@@ -45,6 +46,11 @@ const {
   commitHash,
   uuidArg,
   pipelineRef,
+  isProtectedBranch,
+  parseProtectedBranches,
+  protectedBranchesInEnvFile,
+  buildProtectedBranchRe,
+  protectedBranchMessage,
 } = await import("./server.js");
 
 let failures = 0;
@@ -127,15 +133,13 @@ check(
 check("edit comment text (PUT .../42/comments/5)", isWriteAllowed("PUT", `${WS}/42/comments/5`, { content: { raw: "x" } }), true);
 check("resolve thread (POST .../42/comments/5/resolve)", isWriteAllowed("POST", `${WS}/42/comments/5/resolve`), true);
 check("reopen thread (DELETE .../42/comments/5/resolve)", isWriteAllowed("DELETE", `${WS}/42/comments/5/resolve`), true);
-check("merge with no body (POST .../42/merge)", isWriteAllowed("POST", `${WS}/42/merge`), true);
-check("merge, every allowed field", isWriteAllowed("POST", `${WS}/42/merge`, { message: "m", close_source_branch: false, merge_strategy: "squash" }), true);
-check("decline with no body (POST .../42/decline)", isWriteAllowed("POST", `${WS}/42/decline`), true);
-check("decline with a message", isWriteAllowed("POST", `${WS}/42/decline`, { message: "superseded" }), true);
 
 process.stdout.write("write allowlist — REFUSED (the boundary):\n");
-check("merge via GET (wrong method)", isWriteAllowed("GET", `${WS}/42/merge`), false);
-check("merge via PUT (wrong method)", isWriteAllowed("PUT", `${WS}/42/merge`, { message: "m" }), false);
-check("decline via DELETE (wrong method)", isWriteAllowed("DELETE", `${WS}/42/decline`), false);
+check("merge", isWriteAllowed("POST", `${WS}/42/merge`), false);
+check("decline", isWriteAllowed("POST", `${WS}/42/decline`), false);
+check("merge with a body", isWriteAllowed("POST", `${WS}/42/merge`, { message: "m", close_source_branch: false, merge_strategy: "squash" }), false);
+check("decline with a body", isWriteAllowed("POST", `${WS}/42/decline`, { message: "m" }), false);
+check("merge via PUT", isWriteAllowed("PUT", `${WS}/42/merge`, { message: "m" }), false);
 check("update PR with no body", isWriteAllowed("PUT", `${WS}/42`), false);
 check("update PR with an empty body", isWriteAllowed("PUT", `${WS}/42`, {}), false);
 check("update PR state (merge via PUT)", isWriteAllowed("PUT", `${WS}/42`, { title: "t", state: "MERGED" }), false);
@@ -163,6 +167,7 @@ check("approve as GET (wrong method)", isWriteAllowed("GET", `${WS}/42/approve`)
 check("non-numeric id", isWriteAllowed("POST", `${WS}/abc/approve`), false);
 check("trailing path past approve", isWriteAllowed("POST", `${WS}/42/approve/extra`), false);
 check("traversal toward merge", isWriteAllowed("POST", `${WS}/42/approve/../merge`), false);
+check("merge approvals (different repo path depth)", isWriteAllowed("POST", "/repositories/ws/repo/pullrequests/42/merge"), false);
 check("merge with a non-numeric PR id", isWriteAllowed("POST", `${WS}/abc/merge`), false);
 check("merge with a trailing path", isWriteAllowed("POST", `${WS}/42/merge/task-status/1`), false);
 check("workspace-level write", isWriteAllowed("POST", "/repositories/acme"), false);
@@ -285,6 +290,7 @@ const allowedLooking = { toString: () => (pathReads++, `${PR42}/approve`) };
 throws("refuses a non-string path even when it reads as an allowed one", () => prepareWrite("POST", allowedLooking));
 check("…without ever stringifying it", pathReads, 0);
 throws("refuses a disallowed write outright", () => prepareWrite("DELETE", PR42));
+throws("refuses a disallowed write outright", () => prepareWrite("POST", `${PR42}/merge`));
 throws("refuses a merge body with a field it may not send", () => prepareWrite("POST", `${PR42}/merge`, { state: "MERGED" }));
 
 process.stdout.write("image upload (POST .../downloads) — allowlist and form rule:\n");
@@ -619,20 +625,6 @@ check("does not mutate its input", input, [{ id: 1 }, { id: 2, parent_id: 1 }]);
 const REPO = "/repositories/acme/some-repo";
 const HASH = "0123456789abcdef0123456789abcdef01234567";
 
-process.stdout.write("write allowlist — merge / decline bodies:\n");
-check("merge body with type", isWriteAllowed("POST", `${WS}/42/merge`, { type: "pullrequest_merge_parameters", message: "m" }), false);
-check("merge body with state", isWriteAllowed("POST", `${WS}/42/merge`, { state: "MERGED" }), false);
-check("merge body with an unknown strategy", isWriteAllowed("POST", `${WS}/42/merge`, { merge_strategy: "force" }), false);
-check("merge body with a non-boolean close_source_branch", isWriteAllowed("POST", `${WS}/42/merge`, { close_source_branch: "yes" }), false);
-check("merge body with a non-string message", isWriteAllowed("POST", `${WS}/42/merge`, { message: { raw: "m" } }), false);
-check("merge body over 128 KiB", isWriteAllowed("POST", `${WS}/42/merge`, { message: "x".repeat(128 * 1024 + 1) }), false);
-check("merge body that is empty", isWriteAllowed("POST", `${WS}/42/merge`, {}), false);
-check("merge body that is an array", isWriteAllowed("POST", `${WS}/42/merge`, [{ message: "m" }]), false);
-check("merge sent as a form", isWriteAllowed("POST", `${WS}/42/merge`, new FormData()), false);
-check("decline body with an extra field", isWriteAllowed("POST", `${WS}/42/decline`, { message: "m", state: "OPEN" }), false);
-check("decline body without a string message", isWriteAllowed("POST", `${WS}/42/decline`, { message: 5 }), false);
-check("decline body that is empty", isWriteAllowed("POST", `${WS}/42/decline`, {}), false);
-
 process.stdout.write("write allowlist — tasks:\n");
 check("create task", isWriteAllowed("POST", `${WS}/42/tasks`, { content: { raw: "do it" } }), true);
 check("create task anchored to a comment", isWriteAllowed("POST", `${WS}/42/tasks`, { content: { raw: "do it" }, comment: { id: 7 } }), true);
@@ -731,7 +723,7 @@ check("a non-string", isSafeCommitPath(7), false);
 check("not a FormData", isAllowedCommitUpload({ message: "m" }), false);
 
 process.stdout.write("write allowlist — pipelines (POST .../pipelines):\n");
-const RUN = { target: { type: "pipeline_ref_target", ref_type: "branch", ref_name: "main" } };
+const RUN = { target: { type: "pipeline_ref_target", ref_type: "branch", ref_name: "feature/x" } };
 const runWith = (patch) => ({ target: { ...RUN.target, ...patch } });
 const PIPES = `${REPO}/pipelines`;
 check("run on a branch", isWriteAllowed("POST", PIPES, RUN), true);
@@ -767,8 +759,6 @@ check("PUT on /pipelines", isWriteAllowed("PUT", PIPES, RUN), false);
 check("delete a pipeline", isWriteAllowed("DELETE", PIPES), false);
 
 process.stdout.write("prepareWrite — the new writes send exactly what was checked:\n");
-check("merge body", prepareWrite("POST", `${PR42}/merge`, { close_source_branch: false, merge_strategy: "squash" }).json, '{"close_source_branch":false,"merge_strategy":"squash"}');
-check("a bodiless decline sends no JSON", prepareWrite("POST", `${PR42}/decline`).json, undefined);
 check(
   "a commit form is copied, not shared",
   (() => {
@@ -812,6 +802,111 @@ check("a short log is returned whole", tailText("a\nb\n", 100), { text: "a\nb\n"
 check("a long log keeps its end, from a whole line", tailText("line1\nline2\nline3\nline4", 14), { text: "line3\nline4", truncated: true, total_chars: 23 });
 check("compact drops links and avatars at any depth", compact({ a: 1, links: { x: 1 }, u: { avatar: "a", name: "n", links: {} }, l: [{ links: 1, k: 2 }] }), { a: 1, u: { name: "n" }, l: [{ k: 2 }] });
 check("compact leaves scalars alone", [compact(null), compact("s"), compact(3)], [null, "s", 3]);
+
+process.stdout.write("isProtectedBranch (env, release and protected branches):\n");
+const PROTECTED = ["main", "master", "mainline", "dev", "develop", "stage", "staging", "prod", "qa", "preview-a1b2", "preview-7", "release/1.2.0", "release/x/y", "release/"];
+for (const n of PROTECTED) check(`refuses ${n}`, isProtectedBranch(n), true);
+for (const n of PROTECTED) check(`refuses refs/heads/${n}`, isProtectedBranch(`refs/heads/${n}`), true);
+for (const n of ["MAIN", "Master", "DEV", "Develop", "STAGING", "PrOd", "QA", "PREVIEW-A1", "Release/1.0", "RELEASE/x", "REFS/HEADS/main", "Refs/Heads/Prod"]) {
+  check(`refuses ${n} (case-insensitive)`, isProtectedBranch(n), true);
+}
+check("refuses a doubled refs/heads/ prefix", isProtectedBranch("refs/heads/refs/heads/main"), true);
+check("refuses surrounding whitespace", [isProtectedBranch(" main"), isProtectedBranch("prod\n")], [true, true]);
+for (const n of [
+  "feature/dev-tools",
+  "PROJ-123-release-notes",
+  "preview-a1-fix", // a * covers letters and digits only, so preview-* does not match the whole name
+  "preview-a1-fix/x",
+  "preview-",
+  "preview",
+  "preview/a1",
+  "feature/main",
+  "hotfix/prod",
+  "release",
+  "releases/1.0",
+  "release-1.0",
+  "pre-release/1.0",
+  "main-fix",
+  "maint",
+  "mainline2",
+  "qa3",
+  "dev2",
+  "devops",
+  "qa-plan",
+  "staged",
+  "stage2",
+  "prod/x",
+  "feature/x",
+  "refs/heads/feature/x",
+  "refs/tags/main",
+  "refs/heads",
+  "",
+]) {
+  check(`allows the look-alike "${n}"`, isProtectedBranch(n), false);
+}
+check("a non-string is not a branch name", [isProtectedBranch(undefined), isProtectedBranch(null), isProtectedBranch(7), isProtectedBranch({})], [false, false, false, false]);
+check(
+  "the refusal says agents may not write to env, release or protected branches, and to use a pull request",
+  [/Agents may not write to env, release or protected branches/.test(protectedBranchMessage("main")), /only by pull request/.test(protectedBranchMessage("main")), protectedBranchMessage("main").includes('"main"')],
+  [true, true, true]
+);
+
+process.stdout.write("BITBUCKET_PROTECTED_BRANCHES:\n");
+check("no value adds no names", [parseProtectedBranches(undefined), parseProtectedBranches(""), parseProtectedBranches(" , ")], [[], [], []]);
+check("names are split on commas and trimmed", parseProtectedBranches(" qa,preview-* , env/eu.1,"), ["qa", "preview-*", "env/eu.1"]);
+for (const bad of ["qa staging", "qa;staging", "(.*)", "qa,pre\\view"]) {
+  let message = "";
+  try { parseProtectedBranches(bad); } catch (err) { message = err.message; }
+  check(`an entry that can't be a branch name throws: ${bad}`, message.includes("is not a branch name"), true);
+}
+check(
+  "the .env line is found with quotes, export, spaces, a comment or CRLF",
+  ["BITBUCKET_PROTECTED_BRANCHES=qa,x", 'A=1\nBITBUCKET_PROTECTED_BRANCHES="qa,x"\nB=2', "export BITBUCKET_PROTECTED_BRANCHES = 'qa,x'", "BITBUCKET_PROTECTED_BRANCHES=qa,x # ours", "BITBUCKET_PROTECTED_BRANCHES=qa,x\r\nB=2\r\n"].map(protectedBranchesInEnvFile),
+  Array(5).fill("qa,x")
+);
+check("a commented-out or missing line gives nothing", [protectedBranchesInEnvFile("# BITBUCKET_PROTECTED_BRANCHES=qa"), protectedBranchesInEnvFile("A=1"), protectedBranchesInEnvFile("")], [undefined, undefined, undefined]);
+check("an empty value gives no names", ["BITBUCKET_PROTECTED_BRANCHES=", "BITBUCKET_PROTECTED_BRANCHES= # none"].map((t) => parseProtectedBranches(protectedBranchesInEnvFile(t))), [[], []]);
+{
+  const re = buildProtectedBranchRe(["env/eu.1"]);
+  check("a dot is only a dot, and release/ is always in", [re.test("env/eu.1"), re.test("env/euX1"), re.test("release/1")], [true, false, true]);
+}
+
+process.stdout.write("write allowlist — protected branches are refused at the boundary too:\n");
+{
+  const R = "/repositories/acme/some-repo";
+  const H = "0123456789abcdef0123456789abcdef01234567";
+  const form = (branch) => {
+    const f = new FormData();
+    f.append("message", "m");
+    f.append("branch", branch);
+    f.append("a.txt", "a");
+    return f;
+  };
+  const run = (ref_type, ref_name) => ({ target: { type: "pipeline_ref_target", ref_type, ref_name } });
+  check("create_branch onto a normal name still passes", isWriteAllowed("POST", `${R}/refs/branches`, { name: "feature/x", target: { hash: H } }), true);
+  check("create_branch named main", isWriteAllowed("POST", `${R}/refs/branches`, { name: "main", target: { hash: H } }), false);
+  check("create_branch named refs/heads/Prod", isWriteAllowed("POST", `${R}/refs/branches`, { name: "refs/heads/Prod", target: { hash: H } }), false);
+  check("create_branch named release/1.0", isWriteAllowed("POST", `${R}/refs/branches`, { name: "release/1.0", target: { hash: H } }), false);
+  check("create_branch named by the team's own pattern", isWriteAllowed("POST", `${R}/refs/branches`, { name: "preview-a1", target: { hash: H } }), false);
+  check("create_branch named like a look-alike", isWriteAllowed("POST", `${R}/refs/branches`, { name: "preview-a1-fix", target: { hash: H } }), true);
+  check("create_commit on a normal branch still passes", isWriteAllowed("POST", `${R}/src`, form("feature/x")), true);
+  for (const b of ["main", "develop", "refs/heads/staging", "QA", "preview-abc1", "release/2.0"]) {
+    check(`create_commit on ${b}`, isWriteAllowed("POST", `${R}/src`, form(b)), false);
+  }
+  check("create_commit on a look-alike", isWriteAllowed("POST", `${R}/src`, form("feature/dev-tools")), true);
+  check("run_pipeline on a normal branch still passes", isWriteAllowed("POST", `${R}/pipelines`, run("branch", "feature/x")), true);
+  for (const b of ["main", "master", "dev", "refs/heads/prod", "Qa", "preview-9", "release/3"]) {
+    check(`run_pipeline on branch ${b}`, isWriteAllowed("POST", `${R}/pipelines`, run("branch", b)), false);
+  }
+  check("run_pipeline on a branch look-alike", isWriteAllowed("POST", `${R}/pipelines`, run("branch", "PROJ-123-release-notes")), true);
+  check("run_pipeline on a tag is judged as a tag, not a branch", isWriteAllowed("POST", `${R}/pipelines`, run("tag", "v1.0")), true);
+  check("run_pipeline with a branch field on the target is refused outright", isWriteAllowed("POST", `${R}/pipelines`, { target: { ...run("tag", "v1").target, branch: "main" } }), false);
+  check(
+    "run_pipeline with a branch field on the commit is refused outright",
+    isWriteAllowed("POST", `${R}/pipelines`, { target: { ...run("tag", "v1").target, commit: { type: "commit", hash: H, branch: "main" } } }),
+    false
+  );
+}
 
 if (failures) {
   process.stderr.write(`\n${failures} test(s) FAILED.\n`);

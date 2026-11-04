@@ -9,6 +9,7 @@
 
 process.env.ATLASSIAN_USER_EMAIL ||= "test@example.com";
 process.env.ATLASSIAN_API_TOKEN ||= "dummy-token";
+process.env.BITBUCKET_PROTECTED_BRANCHES = "qa, preview-*"; // a team's own names, on top of the common ones
 
 const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
 const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
@@ -100,7 +101,7 @@ const REPO_PREFIX = { type: "repository", full_name: "acme/tools" };
 let parity;
 /**
  * Fresh state for the "tools" repo: PR 7 open (close_source_branch true), 8 merged,
- * 9 open and draft (its merge/decline "time out" with a 555). Task 11 is open, 12 resolved.
+ * 9 open and draft. Task 11 is open, 12 resolved.
  * @returns {{ prs: Record<number, any>, tasks: Record<number, any> }} the state.
  */
 const freshParity = () => {
@@ -180,11 +181,6 @@ const parityRoute = (method, path, body) => {
   // --- pull requests
   if (d === "/pullrequests" && method === "GET") return reply(200, { values: [parity.prs[7], parity.prs[8]] });
   if ((m = d.match(/^\/pullrequests\/(\d+)$/)) && method === "GET") return parity.prs[m[1]] ? reply(200, parity.prs[m[1]]) : reply(404, { error: { message: "no PR" } });
-  if ((m = d.match(/^\/pullrequests\/(\d+)\/(merge|decline)$/)) && method === "POST") {
-    if (m[1] === "9") return reply(555, { error: { message: "timeout" } });
-    const done = Object.assign(parity.prs[m[1]], { state: m[2] === "merge" ? "MERGED" : "DECLINED" }, m[2] === "merge" ? { merge_commit: { hash: H2 }, close_source_branch: body?.close_source_branch } : {});
-    return reply(200, done);
-  }
   if (d === "/pullrequests/7/mergeability/checks" && method === "GET") {
     return reply(200, {
       size: 3,
@@ -635,32 +631,6 @@ check("gets one deployment without links", r.json, { uuid: DEP1, state: { name: 
 r = await call("get_deployment", { ...W, deployment: "x/y" });
 check("a malformed deployment UUID is refused before any request", noRequest(r), [true, 0]);
 
-process.stdout.write("merge_pull_request:\n");
-r = await call("merge_pull_request", { ...W, pull_request_id: 7 });
-check("sends the PR's own close_source_branch (the API overwrites it when the body is empty)", r.writes, [{ method: "POST", path: `${T_PATH}/pullrequests/7/merge`, body: { close_source_branch: true } }]);
-check("…and returns the merged PR and merge commit", [r.json?.state, r.json?.merge_commit], ["MERGED", H2]);
-r = await call("merge_pull_request", { ...W, pull_request_id: 7, merge_strategy: "squash", message: "Squash it", close_source_branch: false });
-check("sends strategy, message, and an overriding close_source_branch", r.writes[0]?.body, { close_source_branch: false, message: "Squash it", merge_strategy: "squash" });
-r = await call("merge_pull_request", { ...W, pull_request_id: 8 });
-check("a merged PR is refused without a write", [r.isError, r.writes.length, r.text.includes("MERGED")], [true, 0, true]);
-r = await call("merge_pull_request", { ...W, pull_request_id: 9 });
-check("a timeout (555) says to check the PR before retrying", [r.isError, r.writes.length, r.text.includes("timed out"), r.text.includes("get_pull_request")], [true, 1, true, true]);
-r = await call("merge_pull_request", { ...W, pull_request_id: 7, merge_strategy: "force" });
-check("an unknown strategy is refused before any request", noRequest(r), [true, 0]);
-r = await call("merge_pull_request", { ...W, pull_request_id: 404 });
-check("a missing PR errors without a write", [r.isError, r.writes.length], [true, 0]);
-
-process.stdout.write("decline_pull_request:\n");
-r = await call("decline_pull_request", { ...W, pull_request_id: 7, message: "Superseded by #8" });
-check("sends the reason as the only field", r.writes, [{ method: "POST", path: `${T_PATH}/pullrequests/7/decline`, body: { message: "Superseded by #8" } }]);
-check("…and returns the declined PR", r.json?.state, "DECLINED");
-r = await call("decline_pull_request", { ...W, pull_request_id: 7 });
-check("without a message sends no body", r.writes, [{ method: "POST", path: `${T_PATH}/pullrequests/7/decline` }]);
-r = await call("decline_pull_request", { ...W, pull_request_id: 8 });
-check("a merged PR is refused without a write", [r.isError, r.writes.length], [true, 0]);
-r = await call("decline_pull_request", { ...W, pull_request_id: 9 });
-check("a timeout (555) says to check the PR before retrying", [r.isError, r.text.includes("timed out")], [true, true]);
-
 process.stdout.write("pull-request tasks:\n");
 r = await call("create_pull_request_task", { ...W, pull_request_id: 7, content: "do it", comment_id: 3 });
 check("creates a task anchored to a comment", r.writes, [{ method: "POST", path: `${T_PATH}/pullrequests/7/tasks`, body: { content: { raw: "do it" }, comment: { id: 3 } } }]);
@@ -721,8 +691,8 @@ r = await call("create_commit", { ...W, message: "msg", branch: "feature/x", fil
 check("a parent that isn't a hash is refused before any request", noRequest(r), [true, 0]);
 
 process.stdout.write("run_pipeline:\n");
-r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: "main" });
-check("runs the default pipeline of a branch", r.writes, [{ method: "POST", path: `${T_PATH}/pipelines`, body: { target: { type: "pipeline_ref_target", ref_type: "branch", ref_name: "main" } } }]);
+r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: "feature/x" });
+check("runs the default pipeline of a branch", r.writes, [{ method: "POST", path: `${T_PATH}/pipelines`, body: { target: { type: "pipeline_ref_target", ref_type: "branch", ref_name: "feature/x" } } }]);
 check("…and returns the run with its URL", [r.json?.build_number, r.json?.state, r.json?.url], [44, "PENDING", "https://bitbucket.org/acme/tools/pipelines/results/44"]);
 r = await call("run_pipeline", { ...W, ref_type: "tag", ref_name: "v1", commit: H1, selector_type: "custom", selector_pattern: "deploy-staging", variables: [{ key: "ENV", value: "staging" }, { key: "TOKEN", value: "s3cret", secured: true }] });
 check("pins the commit, names a custom pipeline, and passes variables", r.writes[0]?.body, {
@@ -730,16 +700,42 @@ check("pins the commit, names a custom pipeline, and passes variables", r.writes
   variables: [{ key: "ENV", value: "staging" }, { key: "TOKEN", value: "s3cret", secured: true }],
 });
 check("…and never echoes a variable value back", r.text.includes("s3cret"), false);
-r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: "main", selector_type: "custom" });
+r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: "feature/x", selector_type: "custom" });
 check("a custom selector without a pattern is refused without a write", [r.isError, r.writes.length], [true, 0]);
-r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: "main", selector_pattern: "x" });
+r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: "feature/x", selector_pattern: "x" });
 check("a pattern without a selector type is refused without a write", [r.isError, r.writes.length], [true, 0]);
-r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: "main", commit: "main" });
+r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: "feature/x", commit: "main" });
 check("a commit that isn't a hash is refused before any request", noRequest(r), [true, 0]);
-r = await call("run_pipeline", { ...W, ref_type: "bookmark", ref_name: "main" });
+r = await call("run_pipeline", { ...W, ref_type: "bookmark", ref_name: "feature/x" });
 check("a ref type other than branch/tag is refused before any request", noRequest(r), [true, 0]);
-r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: "main", variables: Array.from({ length: 51 }, (_, i) => ({ key: `V${i}`, value: "x" })) });
+r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: "feature/x", variables: Array.from({ length: 51 }, (_, i) => ({ key: `V${i}`, value: "x" })) });
 check("51 variables are refused before any request", noRequest(r), [true, 0]);
+
+process.stdout.write("env, release and protected branches (no request of any kind is made):\n");
+const REFUSED_BRANCHES = ["main", "master", "mainline", "dev", "develop", "stage", "staging", "prod", "qa", "preview-a1", "release/1.0", "release/x/y", "refs/heads/main", "Main", "PROD", "Refs/Heads/Release/2.0"];
+const refusedWithNoFetch = (res) => [res.isError, requests.length, res.text.includes("Agents may not write to env, release or protected branches"), res.text.includes("only by pull request")];
+for (const b of REFUSED_BRANCHES) {
+  r = await call("create_commit", { ...W, message: "msg", branch: b, files: { "a.txt": "a" } });
+  check(`create_commit onto ${b} is refused, with no fetch`, refusedWithNoFetch(r), [true, 0, true, true]);
+  r = await call("create_branch", { ...W, name: b, target: H1 });
+  check(`create_branch named ${b} is refused, with no fetch`, refusedWithNoFetch(r), [true, 0, true, true]);
+  r = await call("create_branch", { ...W, name: b, target: "dev" });
+  check(`create_branch named ${b} from a branch target does not even look the target up`, refusedWithNoFetch(r), [true, 0, true, true]);
+  r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: b });
+  check(`run_pipeline on branch ${b} is refused, with no fetch`, refusedWithNoFetch(r), [true, 0, true, true]);
+  r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: b, commit: H1, selector_type: "custom", selector_pattern: "deploy" });
+  check(`run_pipeline on branch ${b} pinned to a commit is refused, with no fetch`, refusedWithNoFetch(r), [true, 0, true, true]);
+}
+for (const b of ["feature/dev-tools", "PROJ-123-release-notes", "preview-a1-fix", "preview-a1-fix/x", "release", "hotfix/main"]) {
+  r = await call("create_commit", { ...W, message: "msg", branch: b, files: { "a.txt": "a" } });
+  check(`create_commit onto the look-alike ${b} goes ahead`, [r.isError, r.writes.length, r.writes[0]?.body?.form?.[1]], [false, 1, ["branch", b]]);
+  r = await call("create_branch", { ...W, name: b, target: H1 });
+  check(`create_branch named the look-alike ${b} goes ahead`, [r.isError, r.writes[0]?.body?.name], [false, b]);
+  r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: b });
+  check(`run_pipeline on the look-alike branch ${b} goes ahead`, [r.isError, r.writes[0]?.body?.target?.ref_name], [false, b]);
+}
+r = await call("run_pipeline", { ...W, ref_type: "tag", ref_name: "release/1.0" });
+check("a tag target is judged as a tag, not as a branch name", [r.isError, r.writes.length], [false, 1]);
 
 process.stdout.write("create_pull_request_comment (pending):\n");
 r = await call("create_pull_request_comment", { workspace: "acme", repo: "app", pull_request_id: 42, content: "hi", pending: true });

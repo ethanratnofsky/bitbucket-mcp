@@ -36,29 +36,33 @@
  *                                                        DOWNLOAD_NAME_RE accepts — a
  *                                                        timestamp + random prefix, so it
  *                                                        can't replace an existing file
- *         POST   .../pullrequests/{id}/merge            merge — body limited to message,
- *                                                        close_source_branch, merge_strategy
- *         POST   .../pullrequests/{id}/decline          decline — body limited to message
  *         POST   .../pullrequests/{id}/tasks            create a task — body limited to
  *                                                        content.raw and a comment id
  *         PUT    .../pullrequests/{id}/tasks/{tid}      resolve / reopen a task — body is
  *                                                        exactly { state }
  *         POST   .../refs/branches                      create a branch — body is exactly
- *                                                        { name, target: { hash } }
+ *                                                        { name, target: { hash } }, and
+ *                                                        the name is not an env, release
+ *                                                        or protected branch
  *         POST   .../src                                create ONE commit (multipart:
  *                                                        message, branch, optional single
  *                                                        parent, and file contents; no
- *                                                        deletions, no author override)
+ *                                                        deletions, no author override;
+ *                                                        never onto an env, release or
+ *                                                        protected branch)
  *         POST   .../pipelines                          run a pipeline — body limited to a
- *                                                        ref target, selector and variables
- *   - There is deliberately NO path that can delete a PR, a comment, a branch, a
- *     file, or a download, change a PR's source branch / state, replace a
- *     download, stop a pipeline, or change repository/workspace/pipeline settings.
- *     Those endpoints (and body fields) are not in the allowlist, so bbWrite
- *     refuses them even if a future code change or a malicious prompt tries to
- *     build the request. Merge, decline, branch creation, commits and pipeline
- *     runs were added for parity with the Atlassian MCP server's Bitbucket tools;
- *     each is limited to the exact body shape its tool builds. The ids
+ *                                                        ref target, selector and variables;
+ *                                                        a branch target is never an env,
+ *                                                        release or protected branch
+ *   - There is deliberately NO path that can merge, decline, delete a PR, a
+ *     comment, a branch, a file, or a download, change a PR's source branch /
+ *     state, replace a download, stop a pipeline, or change
+ *     repository/workspace/pipeline settings. Those endpoints (and body fields)
+ *     are not in the allowlist, so bbWrite refuses them even if a future code
+ *     change or a malicious prompt tries to build the request. Branch creation,
+ *     commits and pipeline runs were added for parity with the Atlassian MCP
+ *     server's Bitbucket tools; each is limited to the exact body shape its tool
+ *     builds, and none may name a protected branch (isProtectedBranch). The ids
  *     in each allowlisted path are constrained to digits. The workspace/repo
  *     segments can't escape their place in the path:
  *       - a slash, a "%" escape (single- or double-encoded), or any character
@@ -78,11 +82,11 @@
  *         rewrite (collapsed dot segments, their %2e forms, backslashes) or that
  *         contains an encoded "/", "\", or "." (enc() and PATH_SEGMENT do NOT stop
  *         dot segments: enc("..") is "..", and dots are legal slug characters).
- *     So the path cannot be redirected to a sub-resource that is not on the list
- *     (e.g. a path that only looks like /approve but ends up at /merge).
+ *     So the path cannot be redirected to a sub-resource like /merge or /decline,
+ *     or to another endpoint.
  *   - Inline/multi-line/mention/reply comments (and pending comments) all ride on
  *     the SAME comments POST, so they do not widen the write boundary — it stays
- *     exactly the endpoints above (eighteen).
+ *     exactly the endpoints above (sixteen).
  *   - Emoji reactions on comments are NOT supported: Bitbucket Cloud's public REST
  *     API has no reactions endpoint (only Bitbucket Data Center does).
  *
@@ -117,18 +121,22 @@
  *                                     exclude_current_user (they call GET /user) — optional
  *       Read + comment set = the three read:* scopes (reads, plus posting, editing,
  *       and resolving comments). Read + write = add write:pullrequest (which also
- *       covers merge, decline, and tasks).
+ *       covers PR tasks).
  *
  * Required environment variables:
  *   ATLASSIAN_USER_EMAIL   your Atlassian account email
  *   ATLASSIAN_API_TOKEN    a scoped API token (starts with ATATT...)
  * Optional:
  *   BITBUCKET_TIMEOUT_MS   per-request timeout in ms (default 30000)
+ *   BITBUCKET_PROTECTED_BRANCHES
+ *                          more branch names agents may never write to, separated
+ *                          by commas. Also read from the .env file beside this
+ *                          one, however the server was started
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { basename, extname, isAbsolute } from "node:path";
@@ -170,7 +178,7 @@ const MAX_NAME_STEM = 80; // characters kept from the caller's filename in an up
 const MAX_COMMIT_FILES = 100; // create_commit: files per commit
 const MAX_COMMIT_BYTES = 5 * 1024 * 1024; // create_commit: total UTF-8 bytes of all file contents
 const MAX_COMMIT_PATH_CHARS = 1024; // create_commit: one file path
-const MAX_MESSAGE_BYTES = 128 * 1024; // Bitbucket's limit on a merge or commit message
+const MAX_MESSAGE_BYTES = 128 * 1024; // Bitbucket's limit on a commit message
 const MAX_PIPELINE_VARIABLES = 50; // run_pipeline: variables per run
 const MAX_SCAN_REPOS = 40; // workspace-wide PR searches look at this many repos (most recently updated first)
 const SCAN_CONCURRENCY = 5; // …and query them this many at a time
@@ -393,6 +401,109 @@ const hasOnlyKeys = (obj, allowed) =>
  */
 const isString = (v) => typeof v === "string";
 
+// Branches agents may never write to: environment branches, release branches and
+// the default branches. Changes reach them only through a pull request that a
+// human merges. Matched against the WHOLE name, case-insensitively, after any
+// leading "refs/heads/" is removed, so "feature/dev-tools" and
+// "PROJ-123-release-notes" are NOT protected. These are the common names, always
+// protected together with release/<anything>; a team adds its own through
+// BITBUCKET_PROTECTED_BRANCHES, which keeps them out of this repository.
+const DEFAULT_PROTECTED_BRANCHES = Object.freeze(["main", "master", "mainline", "dev", "develop", "stage", "staging", "prod"]);
+const PROTECTED_BRANCHES_VAR = "BITBUCKET_PROTECTED_BRANCHES";
+const BRANCH_PATTERN_RE = /^[a-z0-9._/*-]+$/i; // one entry: a branch name in which * may stand for letters and digits
+
+/**
+ * The branch names listed in one BITBUCKET_PROTECTED_BRANCHES value.
+ * @param {string | undefined} value - Names separated by commas. `*` stands for one or more letters or digits.
+ * @returns {string[]} the names, without blanks; [] when the value is missing or empty.
+ * @throws {Error} on an entry that can't be a branch name, so a typo stops the server instead of leaving a branch open.
+ */
+export const parseProtectedBranches = (value) => {
+  const names = (value ?? "").split(",").map((n) => n.trim()).filter(Boolean);
+  const bad = names.find((n) => !BRANCH_PATTERN_RE.test(n));
+  if (bad) throw new Error(`${PROTECTED_BRANCHES_VAR} has an entry that is not a branch name: "${bad}". Separate names with commas.`);
+  return names;
+};
+
+/**
+ * The BITBUCKET_PROTECTED_BRANCHES value in the text of a .env file. Nothing else in the file is looked at.
+ * @param {string} text - The file's contents.
+ * @returns {string | undefined} the last such line's value, without quotes or a trailing comment; undefined when there is none.
+ */
+export const protectedBranchesInEnvFile = (text) => {
+  const lines = [...text.matchAll(new RegExp(`^[ \\t]*(?:export[ \\t]+)?${PROTECTED_BRANCHES_VAR}[ \\t]*=(.*)$`, "gm"))];
+  if (!lines.length) return undefined;
+  const value = lines.at(-1)[1].trim();
+  return value.match(/^(["'])(.*?)\1/)?.[2] ?? value.replace(/(?:^|\s+)#.*$/, "");
+};
+
+/**
+ * The text of the .env file beside this one. An MCP client that passes the
+ * credentials itself doesn't load that file, and must not lose the names in it.
+ * @returns {string} the contents, or "" when there is no such file.
+ * @throws {Error} when the file exists but can't be read.
+ */
+const readEnvFile = () => {
+  try {
+    return readFileSync(new URL(".env", import.meta.url), "utf8");
+  } catch (err) {
+    if (err.code === "ENOENT") return "";
+    throw err;
+  }
+};
+
+/**
+ * Build the test for a protected branch name.
+ * @param {readonly string[]} names - Names as parseProtectedBranches returns them.
+ * @returns {RegExp} matches a whole name, ignoring case; release/<anything> is always included.
+ */
+export const buildProtectedBranchRe = (names) => {
+  const sources = names.map((n) => n.replace(/[.]/g, "\\.").replace(/\*/g, "[a-z0-9]+"));
+  return new RegExp(`^(?:${[...sources, "release\\/[\\s\\S]*"].join("|")})$`, "i");
+};
+
+/**
+ * Every protected name: the common ones, then those from the environment and from the .env file. The two add up, so
+ * neither can take a name off the other's list. Exits when a list can't be read, since a guard with gaps is worse.
+ * @returns {string[]} the names, each once.
+ */
+const loadProtectedBranches = () => {
+  try {
+    const own = [process.env[PROTECTED_BRANCHES_VAR], protectedBranchesInEnvFile(readEnvFile())].flatMap(parseProtectedBranches);
+    return [...new Set([...DEFAULT_PROTECTED_BRANCHES, ...own])];
+  } catch (err) {
+    process.stderr.write(`[bitbucket-mcp] ${err.message}\n`);
+    process.exit(1);
+  }
+};
+
+const PROTECTED_BRANCHES = loadProtectedBranches();
+const PROTECTED_BRANCH_RE = buildProtectedBranchRe(PROTECTED_BRANCHES);
+const PROTECTED_BRANCHES_TEXT = [...PROTECTED_BRANCHES, "release/*"].join(", "); // for the tool descriptions
+
+/**
+ * Whether `name` is an env, release or protected branch: one of PROTECTED_BRANCHES or
+ * release/<anything>. The whole name must match (case-insensitive) once leading
+ * "refs/heads/" prefixes and surrounding whitespace are removed.
+ * @param {unknown} name - A branch name as the caller wrote it.
+ * @returns {boolean} true for a protected name; false for anything else, including non-strings
+ *   (callers reject non-strings with their own schema/body rules).
+ */
+export const isProtectedBranch = (name) => {
+  if (typeof name !== "string") return false;
+  let n = name.trim();
+  while (/^refs\/heads\//i.test(n)) n = n.replace(/^refs\/heads\//i, "");
+  return PROTECTED_BRANCH_RE.test(n);
+};
+
+/**
+ * The refusal text for a write aimed at a protected branch.
+ * @param {string} name - The branch name the caller asked for.
+ * @returns {string} an error message naming the branch and the pull-request route.
+ */
+export const protectedBranchMessage = (name) =>
+  `Refused: "${name}" is an env, release or protected branch. Agents may not write to env, release or protected branches; changes reach them only by pull request (create_branch from a feature name, create_commit there, then create_pull_request).`;
+
 // --- Bitbucket's nested request shapes: each builder sits next to the check that
 // accepts exactly what it builds, so the two can't drift apart. ---
 
@@ -595,10 +706,9 @@ export const isAllowedDownloadUpload = (form) => {
 };
 
 // --- Bodies for the writes added for parity with the Atlassian MCP server's
-// Bitbucket tools (merge, decline, tasks, branches, commits, pipelines). Each
+// Bitbucket tools (tasks, branches, commits, pipelines). Each
 // rule accepts exactly what the matching tool builds and nothing else. ---
 
-const MERGE_STRATEGIES = Object.freeze(["merge_commit", "squash", "fast_forward", "squash_fast_forward", "rebase_fast_forward", "rebase_merge"]);
 const TASK_STATES = Object.freeze(["RESOLVED", "UNRESOLVED"]);
 const PIPELINE_REF_TYPES = Object.freeze(["branch", "tag"]);
 const PIPELINE_SELECTOR_TYPES = Object.freeze(["default", "custom", "branches", "tags", "bookmarks", "pull-requests"]);
@@ -624,27 +734,6 @@ const isNonEmptyString = (v) => isString(v) && v.length > 0;
 const isMessage = (v) => isString(v) && Buffer.byteLength(v) <= MAX_MESSAGE_BYTES;
 
 /**
- * Body rule for `POST .../pullrequests/{id}/merge`: no body at all, or only a
- * message, a close_source_branch flag, and a known merge strategy. Never `type`,
- * `state`, or anything else.
- * @param {unknown} body - The parsed JSON body bbWrite is about to send, or undefined.
- * @returns {boolean} true when the body stays inside the merge boundary.
- */
-const isAllowedMerge = (body) =>
-  body === undefined ||
-  (hasOnlyKeys(body, ["message", "close_source_branch", "merge_strategy"]) &&
-    (body.message === undefined || isMessage(body.message)) &&
-    (body.close_source_branch === undefined || isBoolean(body.close_source_branch)) &&
-    (body.merge_strategy === undefined || MERGE_STRATEGIES.includes(body.merge_strategy)));
-
-/**
- * Body rule for `POST .../pullrequests/{id}/decline`: no body, or exactly a message.
- * @param {unknown} body - The parsed JSON body bbWrite is about to send, or undefined.
- * @returns {boolean} true for undefined or `{ message: <string> }`.
- */
-const isAllowedDecline = (body) => body === undefined || (hasOnlyKeys(body, ["message"]) && isMessage(body.message));
-
-/**
  * Body rule for `POST .../pullrequests/{id}/tasks`: the task text, optionally
  * anchored to a comment id.
  * @param {unknown} body - The parsed JSON body bbWrite is about to send.
@@ -667,12 +756,13 @@ const isAllowedTaskState = (body) => hasOnlyKeys(body, ["state"]) && TASK_STATES
 /**
  * Body rule for `POST .../refs/branches`: a name and the commit to start from.
  * @param {unknown} body - The parsed JSON body bbWrite is about to send.
- * @returns {boolean} true only for `{ name: <non-empty string>, target: { hash: <hex> } }`.
+ * @returns {boolean} true only for `{ name: <non-empty string, not a protected branch>, target: { hash: <hex> } }`.
  */
 const isAllowedBranchCreate = (body) =>
   hasOnlyKeys(body, ["name", "target"]) &&
   isNonEmptyString(body.name) &&
   body.name.length <= 255 &&
+  !isProtectedBranch(body.name) &&
   hasOnlyKeys(body.target, ["hash"]) &&
   isString(body.target.hash) &&
   COMMIT_HASH_PATTERN.test(body.target.hash);
@@ -715,6 +805,7 @@ export const isAllowedCommitUpload = (form) => {
   const branch = get(COMMIT_FIELD.BRANCH);
   const parents = get(COMMIT_FIELD.PARENTS);
   if (!isNonEmptyString(message) || !isMessage(message) || !isNonEmptyString(branch) || branch.length > 255) return false;
+  if (isProtectedBranch(branch)) return false;
   if (parents !== undefined && !COMMIT_HASH_PATTERN.test(parents)) return false;
   if (files.length < 1 || files.length > MAX_COMMIT_FILES || !files.every(([k]) => isSafeCommitPath(k))) return false;
   return files.reduce((sum, [, v]) => sum + Buffer.byteLength(v), 0) <= MAX_COMMIT_BYTES;
@@ -731,6 +822,7 @@ const isPipelineTarget = (t) =>
   t.type === "pipeline_ref_target" &&
   PIPELINE_REF_TYPES.includes(t.ref_type) &&
   isNonEmptyString(t.ref_name) &&
+  !(t.ref_type === "branch" && isProtectedBranch(t.ref_name)) &&
   (t.commit === undefined || (hasOnlyKeys(t.commit, ["type", "hash"]) && t.commit.type === "commit" && isString(t.commit.hash) && COMMIT_HASH_PATTERN.test(t.commit.hash))) &&
   (t.selector === undefined ||
     (hasOnlyKeys(t.selector, ["type", "pattern"]) && PIPELINE_SELECTOR_TYPES.includes(t.selector.type) && (t.selector.pattern === undefined || isString(t.selector.pattern))));
@@ -774,8 +866,6 @@ const WRITE_ALLOWLIST = [
   { method: "POST", re: pullRequestRoute(String.raw`/\d+/request-changes`), what: "request changes on PR" },
   { method: "DELETE", re: pullRequestRoute(String.raw`/\d+/request-changes`), what: "withdraw request-changes on PR" },
   { method: "POST", re: repoRoute("/downloads"), multipart: true, body: isAllowedDownloadUpload, what: "upload a uniquely-named image to repository Downloads" },
-  { method: "POST", re: pullRequestRoute(String.raw`/\d+/merge`), body: isAllowedMerge, what: "merge PR (message, close_source_branch, merge_strategy only)" },
-  { method: "POST", re: pullRequestRoute(String.raw`/\d+/decline`), body: isAllowedDecline, what: "decline PR (optional message only)" },
   { method: "POST", re: pullRequestRoute(String.raw`/\d+/tasks`), body: isAllowedTaskCreate, what: "create a PR task" },
   { method: "PUT", re: pullRequestRoute(String.raw`/\d+/tasks/\d+`), body: isAllowedTaskState, what: "resolve or reopen a PR task (state only)" },
   { method: "POST", re: repoRoute("/refs/branches"), body: isAllowedBranchCreate, what: "create a branch from a commit" },
@@ -838,7 +928,7 @@ export const prepareWrite = (method, path, body) => {
   if (!isWriteAllowed(method, path, checked)) {
     const shown = typeof path === "string" ? path : "(a non-string path)"; // never stringify a refused non-string
     throw new Error(
-      `bbWrite refuses ${method} ${shown}: not in the write allowlist (or the body has a field it may not send). This server cannot delete PRs, comments, branches, files, or downloads; a PR update may change only title, description, reviewers, draft, and destination branch; merge, decline, task, branch, commit, and pipeline-run bodies are limited to the fields their tools send; and an image upload must be one uniquely-named image.`
+      `bbWrite refuses ${method} ${shown}: not in the write allowlist (or the body has a field it may not send). This server cannot delete PRs, comments, branches, files, or downloads; a PR update may change only title, description, reviewers, draft, and destination branch; this server cannot merge or decline PRs; task, branch, commit, and pipeline-run bodies are limited to the fields their tools send, and may not name an env, release, or protected branch; and an image upload must be one uniquely-named image.`
     );
   }
   return { url: BASE + path, json, form };
@@ -2960,96 +3050,6 @@ server.registerTool(
 // ===================== MORE WRITE TOOLS (Atlassian MCP parity) =====================
 
 server.registerTool(
-  "merge_pull_request",
-  {
-    title: "Merge a pull request",
-    description:
-      "MERGE an OPEN pull request. This changes the destination branch and cannot be undone from here. Check get_pull_request_mergeability first. " +
-      "Optional: 'merge_strategy' (the repository's settings may allow only some), 'message' (the merge commit message), 'close_source_branch' (delete the source branch after merging; if omitted the PR's own setting is kept). " +
-      "The tool reads the PR first and refuses one that isn't OPEN. A 409 means a conflict or a failed merge check; a timeout (555) means check get_pull_request before retrying.",
-    inputSchema: {
-      workspace: slug,
-      repo: slug,
-      pull_request_id: z.number().int(),
-      merge_strategy: z.enum(MERGE_STRATEGIES).optional().describe("How to merge (default: the repository's default strategy)"),
-      message: z.string().min(1).optional().describe("Merge commit message"),
-      close_source_branch: z.boolean().optional().describe("Delete the source branch after merging (default: the PR's own setting)"),
-    },
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  },
-  /**
-   * Merge an open PR (POST .../merge). Reads the PR first, and always sends
-   * close_source_branch (the PR's own value unless overridden), because Bitbucket
-   * overwrites that setting with `false` when the merge request has no body.
-   * @param {{ workspace: string, repo: string, pull_request_id: number, merge_strategy?: string,
-   *   message?: string, close_source_branch?: boolean }} args - Validated tool input.
-   * @returns {Promise<object>} the tool result: the merged PR's summary and merge commit hash; an isError
-   *   result for a PR that isn't OPEN or a merge that timed out. Other failures (409 conflict, 403) propagate to wrap().
-   */
-  wrap(async ({ workspace, repo, pull_request_id, merge_strategy, message, close_source_branch }) => {
-    const path = `${repoPath(workspace, repo)}/pullrequests/${pull_request_id}`;
-    const pr = await bbGet(path);
-    if (pr.state !== PR_STATE_OPEN) return fail(`PR #${pull_request_id} is ${pr.state}; only OPEN pull requests can be merged.`);
-    const body = { close_source_branch: close_source_branch ?? Boolean(pr.close_source_branch) };
-    if (message !== undefined) body.message = message;
-    if (merge_strategy !== undefined) body.merge_strategy = merge_strategy;
-    let merged;
-    try {
-      merged = await bbWrite("POST", `${path}/merge`, { body });
-    } catch (e) {
-      if (e?.status === 555) {
-        return fail(`[bitbucket-mcp] ${e.message}\nBitbucket timed out while merging. The merge may or may not have completed: check get_pull_request for PR #${pull_request_id} before retrying.`);
-      }
-      throw e;
-    }
-    if (!merged || typeof merged !== "object" || merged.id === undefined) {
-      return ok({ pull_request_id, result: "merge requested", note: "Bitbucket answered without the pull request. Check get_pull_request for its state." });
-    }
-    return ok({ ...prSummary(merged), merge_commit: merged.merge_commit?.hash, close_source_branch: merged.close_source_branch });
-  })
-);
-
-server.registerTool(
-  "decline_pull_request",
-  {
-    title: "Decline a pull request",
-    description:
-      "DECLINE (close without merging) an OPEN pull request, optionally with a 'message' explaining why. Bitbucket may not let you reopen a declined PR, so be sure. The tool reads the PR first and refuses one that isn't OPEN.",
-    inputSchema: {
-      workspace: slug,
-      repo: slug,
-      pull_request_id: z.number().int(),
-      message: z.string().min(1).optional().describe("Why the PR is being declined"),
-    },
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  },
-  /**
-   * Decline an open PR (POST .../decline).
-   * @param {{ workspace: string, repo: string, pull_request_id: number, message?: string }} args - Validated tool input.
-   * @returns {Promise<object>} the tool result: the declined PR's summary; an isError result for a PR that isn't OPEN
-   *   or a decline that timed out. Other failures propagate to wrap().
-   */
-  wrap(async ({ workspace, repo, pull_request_id, message }) => {
-    const path = `${repoPath(workspace, repo)}/pullrequests/${pull_request_id}`;
-    const pr = await bbGet(path);
-    if (pr.state !== PR_STATE_OPEN) return fail(`PR #${pull_request_id} is ${pr.state}; only OPEN pull requests can be declined.`);
-    let declined;
-    try {
-      declined = await bbWrite("POST", `${path}/decline`, message === undefined ? {} : { body: { message } });
-    } catch (e) {
-      if (e?.status === 555) {
-        return fail(`[bitbucket-mcp] ${e.message}\nBitbucket timed out while declining. Check get_pull_request for PR #${pull_request_id} before retrying.`);
-      }
-      throw e;
-    }
-    if (!declined || typeof declined !== "object" || declined.id === undefined) {
-      return ok({ pull_request_id, result: "decline requested", note: "Bitbucket answered without the pull request. Check get_pull_request for its state." });
-    }
-    return ok(prSummary(declined));
-  })
-);
-
-server.registerTool(
   "create_pull_request_task",
   {
     title: "Create a pull request task",
@@ -3109,7 +3109,8 @@ server.registerTool(
   {
     title: "Create a branch",
     description:
-      "Create a new branch pointing at 'target': a commit hash, or the name of an existing branch or tag (looked up first as a branch, then as a tag). It cannot delete or move a branch. " +
+      "Create a new branch pointing at 'target': a commit hash, or the name of an existing branch or tag (looked up first as a branch, then as a tag). It cannot delete or move a branch, and refuses env, release and protected names " +
+      `(${PROTECTED_BRANCHES_TEXT}). ` +
       "Typical flow: create_branch, then create_commit onto it, then create_pull_request. (Needs the token's repository write scope.)",
     inputSchema: {
       workspace: slug,
@@ -3126,6 +3127,7 @@ server.registerTool(
    *   target errors before any write; a name that already exists is Bitbucket's error, propagated to wrap().
    */
   wrap(async ({ workspace, repo, name, target }) => {
+    if (isProtectedBranch(name)) return fail(protectedBranchMessage(name)); // before any request
     const hash = await resolveCommitish(workspace, repo, target);
     const created = await bbWrite("POST", `${repoPath(workspace, repo)}/refs/branches`, { body: { name, target: { hash } } });
     return ok({ ...branchSummary(created && typeof created === "object" ? created : { name, target: { hash } }), created_from: target, base_commit: hash });
@@ -3140,7 +3142,8 @@ server.registerTool(
       "Create ONE commit on a branch from text files: 'files' maps repo-relative paths to their full new contents (an existing file is replaced, a new path is added). " +
       "It cannot delete files, upload binaries, override the author, or push several commits. 'branch' is required (create it with create_branch first; to commit to an existing branch, pass its name). " +
       `Limits: at most ${MAX_COMMIT_FILES} files and ${MAX_COMMIT_BYTES / (1024 * 1024)} MiB of contents; a file named exactly message, branch, parents, author or files at the repo root can't be written. ` +
-      "Bitbucket's branch permissions still apply (a protected branch refuses the commit). Returns the branch's new head hash. (Needs the token's repository write scope.)",
+      `Refused for env, release and protected branches (${PROTECTED_BRANCHES_TEXT}): those change only by pull request. ` +
+      "Bitbucket's own branch permissions still apply. Returns the branch's new head hash. (Needs the token's repository write scope.)",
     inputSchema: {
       workspace: slug,
       repo: slug,
@@ -3159,6 +3162,7 @@ server.registerTool(
    *   the new head commit. An unsafe path, too many files, or too much content errors before any write.
    */
   wrap(async ({ workspace, repo, message, branch, files, parents }) => {
+    if (isProtectedBranch(branch)) return fail(protectedBranchMessage(branch)); // before any request
     const entries = Object.entries(files);
     if (!entries.length) return fail("files must name at least one path.");
     if (entries.length > MAX_COMMIT_FILES) return fail(`Too many files (${entries.length}); one commit takes at most ${MAX_COMMIT_FILES}.`);
@@ -3194,14 +3198,15 @@ server.registerTool(
   {
     title: "Run a pipeline",
     description:
-      "START a Bitbucket Pipelines run on a branch or tag, optionally pinned to a commit. This runs the CI/CD definition in bitbucket-pipelines.yml on that ref — which can build, test, or DEPLOY — so be sure of the ref. " +
+      "START a Bitbucket Pipelines run on a branch or tag, optionally pinned to a commit. This runs the CI/CD definition in bitbucket-pipelines.yml on that ref — which can build, test, or DEPLOY — so be sure of the ref. A branch run is refused for env, release and protected branches " +
+      `(${PROTECTED_BRANCHES_TEXT}). ` +
       "Omit 'selector_type' to run the ref's default pipeline. For a manually triggered pipeline set selector_type 'custom' and selector_pattern to the exact name under 'custom:' in bitbucket-pipelines.yml (omitting it for a custom-only pipeline fails with 'bitbucket-pipelines.yml not found'); for pull-request pipelines use selector_type 'pull-requests' and selector_pattern '**'. " +
       "'variables' are passed to this run; mark secrets with secured true. This tool cannot stop a pipeline or change pipeline settings. (Needs the token's pipeline write scope.) Follow the run with get_pipeline.",
     inputSchema: {
       workspace: slug,
       repo: slug,
       ref_type: z.enum(PIPELINE_REF_TYPES).describe("'branch' or 'tag'"),
-      ref_name: nameArg.describe("Branch or tag name, e.g. 'main'"),
+      ref_name: nameArg.describe("Branch or tag name, e.g. 'feature/x'"),
       commit: commitHash.optional().describe("Run against this commit of the ref instead of its latest"),
       selector_type: z.enum(PIPELINE_SELECTOR_TYPES).optional().describe("Which pipeline definition to run (default: the ref's default pipeline)"),
       selector_pattern: z.string().min(1).optional().describe("The pipeline's name or pattern (required for 'custom')"),
@@ -3221,6 +3226,7 @@ server.registerTool(
    *   an isError result for a selector that is missing its type or its pattern.
    */
   wrap(async ({ workspace, repo, ref_type, ref_name, commit, selector_type, selector_pattern, variables }) => {
+    if (ref_type === "branch" && isProtectedBranch(ref_name)) return fail(protectedBranchMessage(ref_name)); // before any request
     if (selector_pattern !== undefined && selector_type === undefined) return fail("selector_pattern needs selector_type.");
     if (selector_type === "custom" && selector_pattern === undefined) return fail("selector_type 'custom' needs selector_pattern (the pipeline's name).");
     const target = { type: "pipeline_ref_target", ref_type, ref_name };
@@ -3250,5 +3256,5 @@ const invokedDirectly = (() => {
 if (invokedDirectly) {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  process.stderr.write("[bitbucket-mcp] MCP server running (read + PR comment/thread/review/create/update/merge/decline/task + branch/commit/pipeline + image upload tools).\n");
+  process.stderr.write("[bitbucket-mcp] MCP server running (read + PR comment/thread/review/create/update/task + branch/commit/pipeline + image upload tools).\n");
 }

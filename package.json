@@ -1,7 +1,7 @@
 {
   "name": "bitbucket-mcp",
   "version": "2.4.0",
-  "description": "Bitbucket Cloud MCP server: read tools plus an audited, allowlisted set of PR write tools — comment (general, inline, multi-line, @-mention, reply), edit your comments, resolve / reopen threads, approve / request-changes / withdraw, create, update (title, description, reviewers, draft, destination), and upload_pull_request_image (upload a screenshot to repo Downloads to embed in a PR description; never overwrites). No merge/decline/delete, by construction.",
+  "description": "Bitbucket Cloud MCP server: 49 tools. Reads (PRs, diffs, repos, branches, commits, reports, pipelines, deployments) plus an audited, allowlisted set of writes: PR comments, threads, reviews, create/update PR, PR tasks, upload_pull_request_image, create_branch, create_commit and run_pipeline. No merge/decline/delete, by construction. Branch guard: no write to env, release or protected branches (main, master, dev, staging, prod, release/* and the like, plus any you add); those change only by pull request.",
   "type": "module",
   "license": "UNLICENSED",
   "author": "Ethan Ratnofsky",
