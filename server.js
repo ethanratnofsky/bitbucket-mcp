@@ -9,9 +9,9 @@
  *     re-checked, so the Authorization header can never be sent off-host — the
  *     allowlist is authoritative, not undici's redirect behavior. Never logs creds.
  *   - Writes go through bbWrite(), which (a) only accepts POST, PUT, or DELETE,
- *     (b) validates the request path — and, for the two PUTs, the request body's
- *     fields and their types — against WRITE_ALLOWLIST, a small, explicit set of
- *     pull-request endpoints, before a request is made (checking the exact path
+ *     (b) validates the request path — and, for every write that carries a body,
+ *     the body's fields and their types — against WRITE_ALLOWLIST, a small,
+ *     explicit set of endpoints, before a request is made (checking the exact path
  *     string and the exact JSON that will be sent), and (c) like bbGet uses
  *     redirect:"manual" and REFUSES to follow any 3xx, so a write can never be
  *     transparently redirected to a different endpoint with creds attached.
@@ -36,12 +36,29 @@
  *                                                        DOWNLOAD_NAME_RE accepts — a
  *                                                        timestamp + random prefix, so it
  *                                                        can't replace an existing file
- *   - There is deliberately NO path that can merge, decline, delete a PR or a
- *     comment, change a PR's source branch / state / close_source_branch, create or
- *     delete branches, delete or replace a download, or change repository/workspace
- *     settings. Those endpoints
- *     (and body fields) are not in the allowlist, so bbWrite refuses them even if a
- *     future code change or a malicious prompt tries to build the request. The ids
+ *         POST   .../pullrequests/{id}/merge            merge — body limited to message,
+ *                                                        close_source_branch, merge_strategy
+ *         POST   .../pullrequests/{id}/decline          decline — body limited to message
+ *         POST   .../pullrequests/{id}/tasks            create a task — body limited to
+ *                                                        content.raw and a comment id
+ *         PUT    .../pullrequests/{id}/tasks/{tid}      resolve / reopen a task — body is
+ *                                                        exactly { state }
+ *         POST   .../refs/branches                      create a branch — body is exactly
+ *                                                        { name, target: { hash } }
+ *         POST   .../src                                create ONE commit (multipart:
+ *                                                        message, branch, optional single
+ *                                                        parent, and file contents; no
+ *                                                        deletions, no author override)
+ *         POST   .../pipelines                          run a pipeline — body limited to a
+ *                                                        ref target, selector and variables
+ *   - There is deliberately NO path that can delete a PR, a comment, a branch, a
+ *     file, or a download, change a PR's source branch / state, replace a
+ *     download, stop a pipeline, or change repository/workspace/pipeline settings.
+ *     Those endpoints (and body fields) are not in the allowlist, so bbWrite
+ *     refuses them even if a future code change or a malicious prompt tries to
+ *     build the request. Merge, decline, branch creation, commits and pipeline
+ *     runs were added for parity with the Atlassian MCP server's Bitbucket tools;
+ *     each is limited to the exact body shape its tool builds. The ids
  *     in each allowlisted path are constrained to digits. The workspace/repo
  *     segments can't escape their place in the path:
  *       - a slash, a "%" escape (single- or double-encoded), or any character
@@ -61,11 +78,11 @@
  *         rewrite (collapsed dot segments, their %2e forms, backslashes) or that
  *         contains an encoded "/", "\", or "." (enc() and PATH_SEGMENT do NOT stop
  *         dot segments: enc("..") is "..", and dots are legal slug characters).
- *     So the path cannot be redirected to a sub-resource like /merge or /decline,
- *     or to another endpoint.
- *   - Inline/multi-line/mention/reply comments all ride on the SAME comments POST,
- *     so they do not widen the write boundary — it stays exactly the eleven
- *     endpoints above.
+ *     So the path cannot be redirected to a sub-resource that is not on the list
+ *     (e.g. a path that only looks like /approve but ends up at /merge).
+ *   - Inline/multi-line/mention/reply comments (and pending comments) all ride on
+ *     the SAME comments POST, so they do not widen the write boundary — it stays
+ *     exactly the endpoints above (eighteen).
  *   - Emoji reactions on comments are NOT supported: Bitbucket Cloud's public REST
  *     API has no reactions endpoint (only Bitbucket Data Center does).
  *
@@ -87,11 +104,20 @@
  *         write:pullrequest:bitbucket review actions (approve/request-changes),
  *                                     create PR, and update PR — omit to keep the
  *                                     token from changing PRs themselves
- *         write:repository:bitbucket  upload_pull_request_image (Downloads POST) only —
- *                                     optional. Bitbucket lets it do more (push, delete
- *                                     downloads); this server exposes neither
+ *         write:repository:bitbucket  upload_pull_request_image (Downloads POST),
+ *                                     create_branch, and create_commit — optional.
+ *                                     Bitbucket lets it do more (delete branches and
+ *                                     downloads, push anything); this server exposes
+ *                                     none of that
+ *         read:pipeline:bitbucket     pipelines, steps, logs, test reports, deployments
+ *                                     and environments — optional
+ *         write:pipeline:bitbucket    run_pipeline — optional
+ *         read:account:bitbucket      list_workspaces, list_my_pull_requests,
+ *                                     list_my_review_requests, and get_default_reviewers'
+ *                                     exclude_current_user (they call GET /user) — optional
  *       Read + comment set = the three read:* scopes (reads, plus posting, editing,
- *       and resolving comments). Read + write = add write:pullrequest.
+ *       and resolving comments). Read + write = add write:pullrequest (which also
+ *       covers merge, decline, and tasks).
  *
  * Required environment variables:
  *   ATLASSIAN_USER_EMAIL   your Atlassian account email
@@ -141,6 +167,14 @@ const MAX_RETRIES = 3; // GET only; writes are never auto-retried
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // upload_pull_request_image cap: plenty for a screenshot
 const MAX_NAME_STEM = 80; // characters kept from the caller's filename in an uploaded image's name
+const MAX_COMMIT_FILES = 100; // create_commit: files per commit
+const MAX_COMMIT_BYTES = 5 * 1024 * 1024; // create_commit: total UTF-8 bytes of all file contents
+const MAX_COMMIT_PATH_CHARS = 1024; // create_commit: one file path
+const MAX_MESSAGE_BYTES = 128 * 1024; // Bitbucket's limit on a merge or commit message
+const MAX_PIPELINE_VARIABLES = 50; // run_pipeline: variables per run
+const MAX_SCAN_REPOS = 40; // workspace-wide PR searches look at this many repos (most recently updated first)
+const SCAN_CONCURRENCY = 5; // …and query them this many at a time
+const MAX_LOG_CHARS = 50_000; // get_pipeline_step_log: characters returned (the END of the log)
 
 // Regex source for a bare UUID (no braces), shared by toReviewer, the `slug`
 // input schema, and the write allowlist's path segments.
@@ -560,11 +594,169 @@ export const isAllowedDownloadUpload = (form) => {
   return Boolean(type) && DOWNLOAD_NAME_RE.test(file.name) && file.name.endsWith(`.${type.ext}`) && file.size > 0 && file.size <= MAX_IMAGE_BYTES;
 };
 
+// --- Bodies for the writes added for parity with the Atlassian MCP server's
+// Bitbucket tools (merge, decline, tasks, branches, commits, pipelines). Each
+// rule accepts exactly what the matching tool builds and nothing else. ---
+
+const MERGE_STRATEGIES = Object.freeze(["merge_commit", "squash", "fast_forward", "squash_fast_forward", "rebase_fast_forward", "rebase_merge"]);
+const TASK_STATES = Object.freeze(["RESOLVED", "UNRESOLVED"]);
+const PIPELINE_REF_TYPES = Object.freeze(["branch", "tag"]);
+const PIPELINE_SELECTOR_TYPES = Object.freeze(["default", "custom", "branches", "tags", "bookmarks", "pull-requests"]);
+// Top-level multipart field names the Source API treats as commit metadata
+// rather than as a file path. `files` would DELETE paths and `author` would
+// override the commit author; neither is ever sent.
+const COMMIT_FIELD = Object.freeze({ MESSAGE: "message", BRANCH: "branch", PARENTS: "parents" });
+const COMMIT_RESERVED_NAMES = Object.freeze(["message", "branch", "parents", "author", "files"]);
+const COMMIT_HASH_PATTERN = /^[0-9a-fA-F]{4,64}$/;
+
+/**
+ * Whether `v` is a non-empty string.
+ * @param {unknown} v - Any value.
+ * @returns {boolean} true only for a string with at least one character.
+ */
+const isNonEmptyString = (v) => isString(v) && v.length > 0;
+
+/**
+ * Whether `v` is a string within the 128 KiB message limit.
+ * @param {unknown} v - Any value.
+ * @returns {boolean} true for a string of at most MAX_MESSAGE_BYTES UTF-8 bytes.
+ */
+const isMessage = (v) => isString(v) && Buffer.byteLength(v) <= MAX_MESSAGE_BYTES;
+
+/**
+ * Body rule for `POST .../pullrequests/{id}/merge`: no body at all, or only a
+ * message, a close_source_branch flag, and a known merge strategy. Never `type`,
+ * `state`, or anything else.
+ * @param {unknown} body - The parsed JSON body bbWrite is about to send, or undefined.
+ * @returns {boolean} true when the body stays inside the merge boundary.
+ */
+const isAllowedMerge = (body) =>
+  body === undefined ||
+  (hasOnlyKeys(body, ["message", "close_source_branch", "merge_strategy"]) &&
+    (body.message === undefined || isMessage(body.message)) &&
+    (body.close_source_branch === undefined || isBoolean(body.close_source_branch)) &&
+    (body.merge_strategy === undefined || MERGE_STRATEGIES.includes(body.merge_strategy)));
+
+/**
+ * Body rule for `POST .../pullrequests/{id}/decline`: no body, or exactly a message.
+ * @param {unknown} body - The parsed JSON body bbWrite is about to send, or undefined.
+ * @returns {boolean} true for undefined or `{ message: <string> }`.
+ */
+const isAllowedDecline = (body) => body === undefined || (hasOnlyKeys(body, ["message"]) && isMessage(body.message));
+
+/**
+ * Body rule for `POST .../pullrequests/{id}/tasks`: the task text, optionally
+ * anchored to a comment id.
+ * @param {unknown} body - The parsed JSON body bbWrite is about to send.
+ * @returns {boolean} true for `{ content: { raw: <non-empty string> }, comment?: { id: <positive integer> } }`.
+ */
+const isAllowedTaskCreate = (body) =>
+  hasOnlyKeys(body, ["content", "comment"]) &&
+  hasOnlyKeys(body.content, ["raw"]) &&
+  isNonEmptyString(body.content.raw) &&
+  (body.comment === undefined || (hasOnlyKeys(body.comment, ["id"]) && Number.isInteger(body.comment.id) && body.comment.id > 0));
+
+/**
+ * Body rule for `PUT .../pullrequests/{id}/tasks/{tid}`: the state and nothing
+ * else, so a task's text can't be rewritten through this tool.
+ * @param {unknown} body - The parsed JSON body bbWrite is about to send.
+ * @returns {boolean} true only for `{ state: "RESOLVED" | "UNRESOLVED" }`.
+ */
+const isAllowedTaskState = (body) => hasOnlyKeys(body, ["state"]) && TASK_STATES.includes(body.state);
+
+/**
+ * Body rule for `POST .../refs/branches`: a name and the commit to start from.
+ * @param {unknown} body - The parsed JSON body bbWrite is about to send.
+ * @returns {boolean} true only for `{ name: <non-empty string>, target: { hash: <hex> } }`.
+ */
+const isAllowedBranchCreate = (body) =>
+  hasOnlyKeys(body, ["name", "target"]) &&
+  isNonEmptyString(body.name) &&
+  body.name.length <= 255 &&
+  hasOnlyKeys(body.target, ["hash"]) &&
+  isString(body.target.hash) &&
+  COMMIT_HASH_PATTERN.test(body.target.hash);
+
+/**
+ * Whether `p` is a file path the commit upload may write: relative, no empty,
+ * "." or ".." segment, no backslash or control character, not one of the Source
+ * API's metadata field names at the top level.
+ * @param {unknown} p - A candidate repo-relative path.
+ * @returns {boolean} true for a safe, plain repo path.
+ */
+export const isSafeCommitPath = (p) =>
+  isString(p) &&
+  p.length > 0 &&
+  p.length <= MAX_COMMIT_PATH_CHARS &&
+  !COMMIT_RESERVED_NAMES.includes(p) &&
+  // eslint-disable-next-line no-control-regex
+  !/[\\\u0000-\u001f\u007f]/.test(p) &&
+  p.split("/").every((s) => s !== "" && s !== "." && s !== "..");
+
+/**
+ * Form rule for `POST .../src`: ONE commit made of a message, a branch, an
+ * optional single parent, and 1..MAX_COMMIT_FILES files given as plain text
+ * fields named by their path. There is no `files` field (which deletes paths)
+ * and no `author` override, no file part (binary upload), no duplicate field,
+ * and the contents total at most MAX_COMMIT_BYTES.
+ * @param {unknown} form - The FormData bbWrite is about to send.
+ * @returns {boolean} true only for a well-formed single-commit upload.
+ */
+export const isAllowedCommitUpload = (form) => {
+  if (!(form instanceof FormData)) return false;
+  const entries = [...form.entries()];
+  if (entries.some(([, v]) => typeof v !== "string")) return false;
+  const keys = entries.map(([k]) => k);
+  if (new Set(keys).size !== keys.length) return false;
+  const get = (k) => entries.find(([key]) => key === k)?.[1];
+  const files = entries.filter(([k]) => !COMMIT_RESERVED_NAMES.includes(k));
+  if (keys.some((k) => COMMIT_RESERVED_NAMES.includes(k) && !Object.values(COMMIT_FIELD).includes(k))) return false; // no author, no files
+  const message = get(COMMIT_FIELD.MESSAGE);
+  const branch = get(COMMIT_FIELD.BRANCH);
+  const parents = get(COMMIT_FIELD.PARENTS);
+  if (!isNonEmptyString(message) || !isMessage(message) || !isNonEmptyString(branch) || branch.length > 255) return false;
+  if (parents !== undefined && !COMMIT_HASH_PATTERN.test(parents)) return false;
+  if (files.length < 1 || files.length > MAX_COMMIT_FILES || !files.every(([k]) => isSafeCommitPath(k))) return false;
+  return files.reduce((sum, [, v]) => sum + Buffer.byteLength(v), 0) <= MAX_COMMIT_BYTES;
+};
+
+/**
+ * Whether `t` is the `target` of a pipeline run: a branch or tag, optionally
+ * pinned to a commit and/or a named pipeline definition.
+ * @param {unknown} t - A candidate `target` value.
+ * @returns {boolean} true only for the shape run_pipeline builds.
+ */
+const isPipelineTarget = (t) =>
+  hasOnlyKeys(t, ["type", "ref_type", "ref_name", "commit", "selector"]) &&
+  t.type === "pipeline_ref_target" &&
+  PIPELINE_REF_TYPES.includes(t.ref_type) &&
+  isNonEmptyString(t.ref_name) &&
+  (t.commit === undefined || (hasOnlyKeys(t.commit, ["type", "hash"]) && t.commit.type === "commit" && isString(t.commit.hash) && COMMIT_HASH_PATTERN.test(t.commit.hash))) &&
+  (t.selector === undefined ||
+    (hasOnlyKeys(t.selector, ["type", "pattern"]) && PIPELINE_SELECTOR_TYPES.includes(t.selector.type) && (t.selector.pattern === undefined || isString(t.selector.pattern))));
+
+/**
+ * Whether `v` is one pipeline variable as run_pipeline builds it.
+ * @param {unknown} v - One entry of `variables`.
+ * @returns {boolean} true only for `{ key: <non-empty>, value: <string>, secured?: <boolean> }`.
+ */
+const isPipelineVariable = (v) => hasOnlyKeys(v, ["key", "value", "secured"]) && isNonEmptyString(v.key) && isString(v.value) && (v.secured === undefined || isBoolean(v.secured));
+
+/**
+ * Body rule for `POST .../pipelines`: a ref target and up to MAX_PIPELINE_VARIABLES variables.
+ * @param {unknown} body - The parsed JSON body bbWrite is about to send.
+ * @returns {boolean} true only for the run shape; nothing else (no `variables` outside the list, no extra fields).
+ */
+const isAllowedPipelineRun = (body) =>
+  hasOnlyKeys(body, ["target", "variables"]) &&
+  isPipelineTarget(body.target) &&
+  (body.variables === undefined || (Array.isArray(body.variables) && body.variables.length <= MAX_PIPELINE_VARIABLES && body.variables.every(isPipelineVariable)));
+
 /**
  * The set of write endpoints this server may touch. Each entry is a (method,
  * path-pattern) pair, plus — for the PUTs, whose body decides what changes — a
  * `body` rule. bbWrite rejects anything that doesn't match exactly, so
- * merge/decline/delete and arbitrary targets are unreachable. The patterns are
+ * delete and arbitrary targets are unreachable. The patterns are
  * anchored; a workspace/repo segment (PATH_SEGMENT) cannot contain a slash or any
  * "%" escape other than an encoded UUID's braces, and the PR and comment ids are
  * constrained to digits. A "." or ".." segment WOULD still match PATH_SEGMENT
@@ -582,6 +774,13 @@ const WRITE_ALLOWLIST = [
   { method: "POST", re: pullRequestRoute(String.raw`/\d+/request-changes`), what: "request changes on PR" },
   { method: "DELETE", re: pullRequestRoute(String.raw`/\d+/request-changes`), what: "withdraw request-changes on PR" },
   { method: "POST", re: repoRoute("/downloads"), multipart: true, body: isAllowedDownloadUpload, what: "upload a uniquely-named image to repository Downloads" },
+  { method: "POST", re: pullRequestRoute(String.raw`/\d+/merge`), body: isAllowedMerge, what: "merge PR (message, close_source_branch, merge_strategy only)" },
+  { method: "POST", re: pullRequestRoute(String.raw`/\d+/decline`), body: isAllowedDecline, what: "decline PR (optional message only)" },
+  { method: "POST", re: pullRequestRoute(String.raw`/\d+/tasks`), body: isAllowedTaskCreate, what: "create a PR task" },
+  { method: "PUT", re: pullRequestRoute(String.raw`/\d+/tasks/\d+`), body: isAllowedTaskState, what: "resolve or reopen a PR task (state only)" },
+  { method: "POST", re: repoRoute("/refs/branches"), body: isAllowedBranchCreate, what: "create a branch from a commit" },
+  { method: "POST", re: repoRoute("/src"), multipart: true, body: isAllowedCommitUpload, what: "create one commit from text files (no deletions, no author override)" },
+  { method: "POST", re: repoRoute("/pipelines"), body: isAllowedPipelineRun, what: "run a pipeline on a branch or tag" },
 ];
 
 /**
@@ -639,7 +838,7 @@ export const prepareWrite = (method, path, body) => {
   if (!isWriteAllowed(method, path, checked)) {
     const shown = typeof path === "string" ? path : "(a non-string path)"; // never stringify a refused non-string
     throw new Error(
-      `bbWrite refuses ${method} ${shown}: not in the write allowlist (or the body has a field it may not send). This server cannot merge, decline, or delete, a PR update may change only title, description, reviewers, draft, and destination branch, and an upload must be one uniquely-named image.`
+      `bbWrite refuses ${method} ${shown}: not in the write allowlist (or the body has a field it may not send). This server cannot delete PRs, comments, branches, files, or downloads; a PR update may change only title, description, reviewers, draft, and destination branch; merge, decline, task, branch, commit, and pipeline-run bodies are limited to the fields their tools send; and an image upload must be one uniquely-named image.`
     );
   }
   return { url: BASE + path, json, form };
@@ -647,7 +846,7 @@ export const prepareWrite = (method, path, body) => {
 
 /**
  * The ONLY write primitive. It refuses any method other than POST/PUT/DELETE and
- * any request not in WRITE_ALLOWLIST (path, and body fields for the PUTs) — see
+ * any request not in WRITE_ALLOWLIST (path, and body fields for every entry with a body rule) — see
  * prepareWrite. Callers build the request from validated arguments; the allowlist
  * is defense-in-depth so the boundary holds even if a call site is wrong. Like
  * bbGet it uses redirect:"manual" and refuses to follow a 3xx, so a write can
@@ -1183,6 +1382,281 @@ const userSummary = (u) => ({
   mention: u?.account_id ? `@{${u.account_id}}` : undefined,
 });
 
+// --- helpers for the tools added for parity with the Atlassian MCP server ---
+
+/**
+ * `/repositories/{workspace}/{repo}` with both segments percent-encoded.
+ * @param {string} workspace - Workspace slug or {uuid}.
+ * @param {string} repo - Repository slug or {uuid}.
+ * @returns {string} the repository's API path, relative to /2.0.
+ */
+const repoPath = (workspace, repo) => `/repositories/${enc(workspace)}/${enc(repo)}`;
+
+/**
+ * Normalise a UUID given with or without braces to the brace-wrapped form Bitbucket uses.
+ * @param {string} s - A UUID that matched REVIEWER_UUID_PATTERN.
+ * @returns {string} `{uuid}`.
+ */
+export const braceUuid = (s) => {
+  const m = String(s).match(REVIEWER_UUID_PATTERN);
+  if (!m) throw new Error(`"${s}" is not a UUID.`);
+  return `{${m[1]}}`;
+};
+
+/**
+ * Normalise a pipeline reference: a build number stays as it is, a UUID gets braces.
+ * @param {string} s - A string that matched PIPELINE_REF_PATTERN.
+ * @returns {string} a build number or `{uuid}`.
+ */
+export const pipelineRefPath = (s) => (/^\d+$/.test(s) ? s : braceUuid(s));
+
+/**
+ * Escape a value for use inside a double-quoted BBQL string.
+ * @param {string} s - Raw text.
+ * @returns {string} the text with `\` and `"` escaped.
+ */
+const bbql = (s) => String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+
+/**
+ * Build the BBQL filter for a pull-request search; every supplied filter must match.
+ * @param {{ author_uuid?: string, reviewer_uuid?: string, title_contains?: string, source_branch?: string,
+ *   destination_branch?: string, draft?: boolean }} filters - The optional filters.
+ * @returns {string} the clauses joined with AND, or "" when none were given. Exported for tests (pure).
+ */
+export const buildPullRequestQuery = ({ author_uuid, reviewer_uuid, title_contains, source_branch, destination_branch, draft } = {}) =>
+  [
+    author_uuid && `author.uuid="${braceUuid(author_uuid)}"`,
+    reviewer_uuid && `reviewers.uuid="${braceUuid(reviewer_uuid)}"`,
+    title_contains && `title ~ "${bbql(title_contains)}"`,
+    source_branch && `source.branch.name="${bbql(source_branch)}"`,
+    destination_branch && `destination.branch.name="${bbql(destination_branch)}"`,
+    draft !== undefined && `draft=${draft ? "true" : "false"}`,
+  ]
+    .filter(Boolean)
+    .join(" AND ");
+
+/**
+ * Drop the noisy parts of a Bitbucket object (`links` and `avatar`, at any depth)
+ * so a pass-through result stays readable.
+ * @param {unknown} v - A Bitbucket JSON value.
+ * @returns {unknown} a copy without `links` or `avatar` keys.
+ */
+export const compact = (v) => {
+  if (Array.isArray(v)) return v.map(compact);
+  if (v && typeof v === "object") {
+    return Object.fromEntries(
+      Object.entries(v)
+        .filter(([k]) => k !== "links" && k !== "avatar")
+        .map(([k, x]) => [k, compact(x)])
+    );
+  }
+  return v;
+};
+
+/**
+ * Keep the END of a long log (where a failure usually is), cut at a line boundary.
+ * @param {string} text - The full log.
+ * @param {number} maxChars - Most characters to return.
+ * @returns {{ text: string, truncated: boolean, total_chars: number }} the tail, whether anything was dropped, and the full length.
+ */
+export const tailText = (text, maxChars = MAX_LOG_CHARS) => {
+  const s = String(text);
+  if (s.length <= maxChars) return { text: s, truncated: false, total_chars: s.length };
+  let cut = s.slice(s.length - maxChars);
+  const nl = cut.indexOf("\n");
+  if (nl >= 0 && nl < cut.length - 1) cut = cut.slice(nl + 1); // start on a whole line
+  return { text: cut, truncated: true, total_chars: s.length };
+};
+
+/**
+ * The authenticated user (GET /user), for tools that filter by "me". Needs the
+ * token's account read scope.
+ * @returns {Promise<{ uuid: string, account_id?: string, display_name?: string }>} the user.
+ * @throws {Error} when Bitbucket returns no uuid.
+ */
+async function getCurrentUser() {
+  const me = await bbGet("/user");
+  if (!me?.uuid) throw new Error("Bitbucket did not return the current user's uuid (GET /user).");
+  return me;
+}
+
+/**
+ * Turn a branch, tag, or commit reference into a full commit hash for create_branch.
+ * A 40/64-digit hash is used as given; otherwise a branch and then a tag of that
+ * name is looked up; a shorter hex string that is neither is passed on as a hash.
+ * @param {string} workspace - Workspace slug.
+ * @param {string} repo - Repository slug.
+ * @param {string} target - Branch, tag, or commit hash.
+ * @returns {Promise<string>} the commit hash.
+ * @throws {Error} when the target is none of those; {BitbucketError} for a non-404 failure.
+ */
+async function resolveCommitish(workspace, repo, target) {
+  if (/^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(target)) return target.toLowerCase();
+  for (const kind of ["branches", "tags"]) {
+    try {
+      const ref = await bbGet(`${repoPath(workspace, repo)}/refs/${kind}/${enc(target)}`);
+      if (ref?.target?.hash) return ref.target.hash;
+    } catch (e) {
+      if (e?.status !== 404) throw e;
+    }
+  }
+  if (COMMIT_HASH_PATTERN.test(target)) return target;
+  throw new Error(`"${target}" is not a branch, tag, or commit hash in ${workspace}/${repo}.`);
+}
+
+/**
+ * Run `fn` over `items` a few at a time, keeping the results in order.
+ * @template T, R
+ * @param {T[]} items - The inputs.
+ * @param {number} size - How many to run at once.
+ * @param {(item: T) => Promise<R>} fn - The async worker.
+ * @returns {Promise<R[]>} the results, in input order.
+ */
+const mapInBatches = async (items, size, fn) => {
+  const out = [];
+  for (let i = 0; i < items.length; i += size) out.push(...(await Promise.all(items.slice(i, i + size).map(fn))));
+  return out;
+};
+
+/**
+ * Search pull requests across a workspace. Bitbucket has no single endpoint for
+ * "all PRs in a workspace", so this lists the most recently updated repositories
+ * (at most MAX_SCAN_REPOS), asks each for its PRs with the same BBQL filter, and
+ * merges the answers newest-first. A repo the token can't read PRs from is skipped
+ * and counted.
+ * @param {string} workspace - Workspace slug.
+ * @param {{ q?: string, states: string[], limit: number }} options - BBQL filter, states to include, and max results.
+ * @returns {Promise<{ pull_requests: object[], has_more: boolean, repos_scanned: number, repos_skipped: number }>} the merged result.
+ */
+async function scanWorkspacePullRequests(workspace, { q, states, limit }) {
+  const { values: repos, has_more: moreRepos } = await bbGetAll(`/repositories/${enc(workspace)}`, {
+    params: { sort: "-updated_on" },
+    limit: MAX_SCAN_REPOS,
+  });
+  let more = moreRepos;
+  let skipped = 0;
+  const found = [];
+  const perRepo = await mapInBatches(repos, SCAN_CONCURRENCY, async (r) => {
+    const name = r.slug ?? r.full_name?.split("/")[1];
+    if (!name) return null;
+    try {
+      return await bbGetAll(`${repoPath(workspace, name)}/pullrequests`, { params: { state: states, ...(q ? { q } : {}), sort: "-updated_on" }, limit });
+    } catch (e) {
+      if (e?.status === 403 || e?.status === 404) return null;
+      throw e;
+    }
+  });
+  for (const res of perRepo) {
+    if (!res) {
+      skipped++;
+      continue;
+    }
+    if (res.has_more) more = true;
+    found.push(...res.values);
+  }
+  found.sort((a, b) => String(b.updated_on).localeCompare(String(a.updated_on)));
+  if (found.length > limit) more = true;
+  return {
+    pull_requests: found.slice(0, limit).map((p) => ({ repository: p.destination?.repository?.full_name, ...prSummary(p) })),
+    has_more: more,
+    repos_scanned: repos.length - skipped,
+    repos_skipped: skipped,
+  };
+}
+
+/**
+ * Compact a pull-request task.
+ * @param {object} t - A task as Bitbucket returns it.
+ * @returns {object} id, state, text, anchor comment id, creator, timestamps, and who resolved it (resolved tasks only).
+ */
+const taskSummary = (t) => ({
+  id: t.id,
+  state: t.state,
+  content: t.content?.raw,
+  comment_id: t.comment?.id,
+  pending: t.pending || undefined,
+  creator: t.creator?.display_name,
+  created_on: t.created_on,
+  updated_on: t.updated_on,
+  resolved_on: t.resolved_on,
+  resolved_by: t.resolved_by?.display_name,
+});
+
+/**
+ * Compact a commit.
+ * @param {object} c - A commit as Bitbucket returns it.
+ * @param {boolean} [full] - Keep the whole message instead of its first line.
+ * @returns {object} hash, message, author, date, parent hashes, and web URL.
+ */
+const commitSummary = (c, full = false) => ({
+  hash: c.hash,
+  message: full ? c.message : String(c.message ?? "").split("\n")[0],
+  author: c.author?.user?.display_name ?? c.author?.raw,
+  date: c.date,
+  parents: (c.parents || []).map((p) => p.hash),
+  url: c.links?.html?.href,
+});
+
+/**
+ * Compact a pipeline run.
+ * @param {object} p - A pipeline as Bitbucket returns it.
+ * @returns {object} uuid, build number, state/result, target ref and commit, trigger, creator, timestamps, and build time.
+ */
+const pipelineSummary = (p) => ({
+  uuid: p.uuid,
+  build_number: p.build_number,
+  state: p.state?.name,
+  result: p.state?.result?.name,
+  stage: p.state?.stage?.name,
+  ref_type: p.target?.ref_type,
+  ref_name: p.target?.ref_name,
+  commit: p.target?.commit?.hash,
+  selector: p.target?.selector ? { type: p.target.selector.type, pattern: p.target.selector.pattern } : undefined,
+  trigger: p.trigger?.name,
+  creator: p.creator?.display_name,
+  created_on: p.created_on,
+  completed_on: p.completed_on,
+  build_seconds_used: p.build_seconds_used,
+});
+
+/**
+ * Compact a pipeline step.
+ * @param {object} s - A step as Bitbucket returns it.
+ * @returns {object} uuid, name, state/result, timestamps, duration, and image name.
+ */
+const stepSummary = (s) => ({
+  uuid: s.uuid,
+  name: s.name,
+  state: s.state?.name,
+  result: s.state?.result?.name,
+  started_on: s.started_on,
+  completed_on: s.completed_on,
+  duration_in_seconds: s.duration_in_seconds,
+  image: s.image?.name,
+});
+
+/**
+ * Compact a repository to the fields get_repository returns.
+ * @param {object} r - A repository as Bitbucket returns it.
+ * @returns {object} repoSummary plus identifiers, project, size, settings, parent, and clone URLs.
+ */
+const repoDetail = (r) => ({
+  ...repoSummary(r),
+  slug: r.slug,
+  uuid: r.uuid,
+  name: r.name,
+  workspace: r.workspace?.slug,
+  project: r.project ? { key: r.project.key, name: r.project.name } : undefined,
+  scm: r.scm,
+  size: r.size,
+  created_on: r.created_on,
+  has_issues: r.has_issues,
+  has_wiki: r.has_wiki,
+  fork_policy: r.fork_policy,
+  parent: r.parent?.full_name,
+  clone_urls: (r.links?.clone || []).map((c) => ({ name: c.name, href: c.href })),
+});
+
 // MCP tool annotations: hints a client may use to decide how to present or
 // confirm a call. Every read tool shares this; each write tool states its own.
 const READ_ONLY_TOOL = Object.freeze({ readOnlyHint: true, openWorldHint: true });
@@ -1210,7 +1684,18 @@ const wrap = (fn) => async (args) => {
 const SLUG_PATTERN = new RegExp(`^(?:\\{${UUID_SOURCE}\\}|(?!\\.\\.?$)[A-Za-z0-9._-]+)$`);
 export const slug = z.string().regex(SLUG_PATTERN, "must be a Bitbucket slug (letters, digits, '.', '_', '-'; not '.' or '..') or a {uuid}");
 
-export const server = new McpServer({ name: "Bitbucket", version: "2.3.0" });
+// Input shapes for the tools added for parity with the Atlassian MCP server.
+// These ids go into paths, so each is limited to what Bitbucket issues (a hash is
+// hex, a UUID is hex groups, a build number is digits); a free-form name is
+// encoded by enc() and may not be "." or "..", which the URL parser would collapse.
+const PIPELINE_REF_PATTERN = new RegExp(`^(?:\\d+|\\{?${UUID_SOURCE}\\}?)$`);
+export const commitHash = z.string().regex(COMMIT_HASH_PATTERN, "must be a commit hash (4-64 hex digits)");
+export const uuidArg = z.string().regex(REVIEWER_UUID_PATTERN, "must be a UUID, with or without braces");
+export const pipelineRef = z.string().regex(PIPELINE_REF_PATTERN, "must be a pipeline UUID (with or without braces) or a build number");
+const nameArg = z.string().min(1).max(255).refine((s) => s !== "." && s !== "..", "must not be '.' or '..'");
+const limitArg = z.number().int().optional().describe(`Max results (1-${MAX_LIMIT}, default ${DEFAULT_LIMIT}); the server auto-paginates to reach it`);
+
+export const server = new McpServer({ name: "Bitbucket", version: "2.4.0" });
 
 // ============================ READ TOOLS ============================
 
@@ -1223,13 +1708,14 @@ server.registerTool(
       workspace: slug.describe("Workspace slug, e.g. 'acme'"),
       repo: slug.describe("Repository slug, e.g. 'frontend-app'"),
       state: z.enum(["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]).optional().describe("PR state filter (default OPEN)"),
+      q: z.string().optional().describe('Optional BBQL filter, e.g. \'author.uuid="{…}" AND title ~ "login"\' or \'source.branch.name="feature/x"\'. Combined with the state filter.'),
       limit: z.number().int().optional().describe(`Max results (1-${MAX_LIMIT}, default ${DEFAULT_LIMIT}); the server auto-paginates to reach it`),
     },
     annotations: READ_ONLY_TOOL,
   },
-  wrap(async ({ workspace, repo, state, limit }) => {
+  wrap(async ({ workspace, repo, state, q, limit }) => {
     const { values, has_more } = await bbGetAll(`/repositories/${enc(workspace)}/${enc(repo)}/pullrequests`, {
-      params: { state: state || "OPEN" },
+      params: { state: state || "OPEN", ...(q ? { q } : {}) },
       limit: clampLimit(limit),
     });
     return ok({ count: values.length, has_more, pull_requests: values.map(prSummary) });
@@ -1596,6 +2082,491 @@ server.registerTool(
   })
 );
 
+// ====================== MORE READ TOOLS (Atlassian MCP parity) ======================
+
+server.registerTool(
+  "get_repository",
+  {
+    title: "Get repository",
+    description: "Details for one repository: identifiers, main branch, project, size, settings, parent (for a fork), and clone URLs. list_repositories gives only a short summary per repo.",
+    inputSchema: { workspace: slug, repo: slug },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo }) => ok(repoDetail(await bbGet(repoPath(workspace, repo)))))
+);
+
+server.registerTool(
+  "get_workspace",
+  {
+    title: "Get workspace",
+    description: "Details for one workspace: slug, uuid, name, visibility, creation date, and URL. (Requires the token's workspace read scope.)",
+    inputSchema: { workspace: slug },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace }) => {
+    const w = await bbGet(`/workspaces/${enc(workspace)}`);
+    return ok({ slug: w.slug, uuid: w.uuid, name: w.name, is_private: w.is_private, created_on: w.created_on, url: w.links?.html?.href });
+  })
+);
+
+server.registerTool(
+  "list_workspaces",
+  {
+    title: "List my workspaces",
+    description: "List the Bitbucket workspaces you belong to, with whether you administer each. Use a workspace's 'slug' as the 'workspace' argument of the other tools. (Needs the token's account read scope.)",
+    inputSchema: {
+      administrator: z.boolean().optional().describe("true: only workspaces you administer"),
+      sort: z.string().optional().describe("Sort field, e.g. 'workspace.name'"),
+      limit: limitArg,
+    },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ administrator, sort, limit }) => {
+    const params = { ...(administrator ? { q: "administrator=true" } : {}), ...(sort ? { sort } : {}) };
+    const { values, has_more } = await bbGetAll("/user/workspaces", { params, limit: clampLimit(limit) });
+    return ok({
+      count: values.length,
+      has_more,
+      workspaces: values.map((a) => ({ slug: a.workspace?.slug, name: a.workspace?.name, uuid: a.workspace?.uuid, administrator: a.administrator })),
+    });
+  })
+);
+
+server.registerTool(
+  "get_branch",
+  {
+    title: "Get branch",
+    description: "Details for one branch: its head commit hash, date, and message. Use list_branches to find branches by name.",
+    inputSchema: { workspace: slug, repo: slug, branch: nameArg.describe("Branch name, e.g. 'main' or 'feature/x'") },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, branch }) => {
+    const b = await bbGet(`${repoPath(workspace, repo)}/refs/branches/${enc(branch)}`);
+    return ok({
+      ...branchSummary(b),
+      head_message: String(b.target?.message ?? "").split("\n")[0],
+      head_author: b.target?.author?.user?.display_name ?? b.target?.author?.raw,
+      default_merge_strategy: b.default_merge_strategy,
+      merge_strategies: b.merge_strategies,
+    });
+  })
+);
+
+server.registerTool(
+  "list_commits",
+  {
+    title: "List commits",
+    description:
+      "List commits, newest first. 'include' picks the branch, tag, or commit whose history to show (default: the repo's main branch); 'exclude' hides a ref's history, so include='feature', exclude='main' lists only what the feature branch adds. Each commit carries its hash (use it with get_commit, list_commit_pull_requests, create_branch, …).",
+    inputSchema: {
+      workspace: slug,
+      repo: slug,
+      include: nameArg.optional().describe("Branch, tag, or commit hash whose history to include (default: the main branch)"),
+      exclude: nameArg.optional().describe("Branch, tag, or commit hash whose history to exclude"),
+      limit: limitArg,
+    },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, include, exclude, limit }) => {
+    const { values, has_more } = await bbGetAll(`${repoPath(workspace, repo)}/commits`, { params: { include, exclude }, limit: clampLimit(limit) });
+    return ok({ count: values.length, has_more, commits: values.map((c) => commitSummary(c)) });
+  })
+);
+
+server.registerTool(
+  "get_commit",
+  {
+    title: "Get commit",
+    description: "Details for one commit by hash (full or short): full message, author, date, parent hashes, and URL.",
+    inputSchema: { workspace: slug, repo: slug, commit: commitHash },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, commit }) => ok(commitSummary(await bbGet(`${repoPath(workspace, repo)}/commit/${enc(commit)}`), true)))
+);
+
+server.registerTool(
+  "list_commit_pull_requests",
+  {
+    title: "List pull requests containing a commit",
+    description: "List the pull requests that contain a commit. (Bitbucket needs its 'Pull Request Commit Links' app installed on the repo; it installs itself the first time someone opens 'Go to pull request' on a commit in the web UI.)",
+    inputSchema: { workspace: slug, repo: slug, commit: commitHash, limit: limitArg },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, commit, limit }) => {
+    const { values, has_more } = await bbGetAll(`${repoPath(workspace, repo)}/commit/${enc(commit)}/pullrequests`, { limit: clampLimit(limit) });
+    return ok({ count: values.length, has_more, pull_requests: values.map((p) => ({ repository: p.destination?.repository?.full_name, ...prSummary(p) })) });
+  })
+);
+
+server.registerTool(
+  "list_commit_reports",
+  {
+    title: "List commit reports",
+    description: "List the code-insights reports (static analysis, coverage, security scans, …) that CI tools attached to a commit. Each report's 'external_id' or 'uuid' is the 'report_id' for get_commit_report and list_commit_report_annotations.",
+    inputSchema: { workspace: slug, repo: slug, commit: commitHash, limit: limitArg },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, commit, limit }) => {
+    const { values, has_more } = await bbGetAll(`${repoPath(workspace, repo)}/commit/${enc(commit)}/reports`, { limit: clampLimit(limit) });
+    return ok({ count: values.length, has_more, reports: compact(values) });
+  })
+);
+
+server.registerTool(
+  "get_commit_report",
+  {
+    title: "Get a commit report",
+    description: "Get one code-insights report attached to a commit: title, result, details, and data points.",
+    inputSchema: { workspace: slug, repo: slug, commit: commitHash, report_id: nameArg.describe("The report's external_id or uuid (from list_commit_reports)") },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, commit, report_id }) => ok(compact(await bbGet(`${repoPath(workspace, repo)}/commit/${enc(commit)}/reports/${enc(report_id)}`))))
+);
+
+server.registerTool(
+  "list_commit_report_annotations",
+  {
+    title: "List a commit report's annotations",
+    description: "List the annotations (per-file, per-line findings) of a code-insights report on a commit.",
+    inputSchema: { workspace: slug, repo: slug, commit: commitHash, report_id: nameArg.describe("The report's external_id or uuid (from list_commit_reports)"), limit: limitArg },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, commit, report_id, limit }) => {
+    const { values, has_more } = await bbGetAll(`${repoPath(workspace, repo)}/commit/${enc(commit)}/reports/${enc(report_id)}/annotations`, { limit: clampLimit(limit) });
+    return ok({ count: values.length, has_more, annotations: compact(values) });
+  })
+);
+
+server.registerTool(
+  "get_default_reviewers",
+  {
+    title: "Get default reviewers",
+    description:
+      "List the effective default reviewers of a repository (the people Bitbucket adds to every new PR there). Use their 'account_id' in create_pull_request's 'reviewers'. Set 'exclude_current_user' to leave yourself out (calls GET /user, which needs the account read scope).",
+    inputSchema: {
+      workspace: slug,
+      repo: slug,
+      exclude_current_user: z.boolean().optional().describe("Leave the authenticated user out of the list (default false)"),
+      limit: limitArg,
+    },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, exclude_current_user, limit }) => {
+    const { values, has_more } = await bbGetAll(`${repoPath(workspace, repo)}/effective-default-reviewers`, { limit: clampLimit(limit) });
+    const me = exclude_current_user ? await getCurrentUser() : undefined;
+    const reviewers = values
+      .filter((v) => !me || v.user?.uuid !== me.uuid)
+      .map((v) => ({ ...reviewerSummary(v.user), reviewer_type: v.reviewer_type }));
+    return ok({ count: reviewers.length, has_more, reviewers });
+  })
+);
+
+server.registerTool(
+  "get_pull_request_mergeability",
+  {
+    title: "Check whether a pull request can be merged",
+    description:
+      "Report the checks Bitbucket runs before a merge (PR state, your merge permission, Git conflicts, branch restrictions such as approvals / builds / resolved tasks, custom merge checks, merge queue) WITHOUT merging. " +
+      "'blockers' lists the checks with blocking=true; FAILED or PENDING alone is not a blocker. UNKNOWN means a check could not be evaluated, not that it passed. No blockers is not a guarantee the merge will succeed: refs, permissions and checks can change, and 'on merge' custom checks only run during the merge. " +
+      "Skip the two most expensive checks with 'exclude_git_check' and 'exclude_max_commits_behind' (then no blockers does not prove the PR is conflict-free / fully mergeable).",
+    inputSchema: {
+      workspace: slug,
+      repo: slug,
+      pull_request_id: z.number().int(),
+      exclude_git_check: z.boolean().optional().describe("Skip the Git conflict check, the most expensive one (default false)"),
+      exclude_max_commits_behind: z.boolean().optional().describe("Skip the check that the source branch isn't too far behind the destination (default false)"),
+    },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, pull_request_id, exclude_git_check, exclude_max_commits_behind }) => {
+    const q = [exclude_git_check && 'type!="git_mergeability_check"', exclude_max_commits_behind && 'check.kind!="maximum_commits_behind"'].filter(Boolean).join(" AND ");
+    const data = await bbGet(`${repoPath(workspace, repo)}/pullrequests/${pull_request_id}/mergeability/checks`, { params: q ? { q } : undefined });
+    const checks = compact(data.values || []);
+    const blockers = checks.filter((c) => c.blocking === true);
+    return ok({
+      pull_request_id,
+      blocker_count: blockers.length,
+      blockers,
+      checks,
+      ...(q ? { note: `Checks skipped (${q}): no blockers here does not establish that the PR is conflict-free or fully mergeable.` } : {}),
+    });
+  })
+);
+
+server.registerTool(
+  "list_pull_request_tasks",
+  {
+    title: "List pull request tasks",
+    description: "List the tasks (checkbox items) on a pull request, each with its id, state (RESOLVED / UNRESOLVED), text, and the comment it hangs off. Use an id with set_pull_request_task_state.",
+    inputSchema: { workspace: slug, repo: slug, pull_request_id: z.number().int(), limit: limitArg },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, pull_request_id, limit }) => {
+    const { values, has_more } = await bbGetAll(`${repoPath(workspace, repo)}/pullrequests/${pull_request_id}/tasks`, { limit: clampLimit(limit) });
+    return ok({ count: values.length, has_more, tasks: values.map(taskSummary) });
+  })
+);
+
+server.registerTool(
+  "list_workspace_pull_requests",
+  {
+    title: "List pull requests across a workspace",
+    description:
+      "Find pull requests across the repositories of a workspace; every filter you pass must match. Bitbucket has no single endpoint for this, so the server asks the " +
+      `${MAX_SCAN_REPOS} most recently updated repositories (${SCAN_CONCURRENCY} at a time) and merges the answers newest first; 'repos_scanned', 'repos_skipped' (no PR access) and 'has_more' say how complete the result is. ` +
+      "Omit 'state' for all states. UUID filters are Bitbucket user UUIDs (not Atlassian account IDs): take them from a PR's author/reviewers or from list_workspace_members. For your own PRs use list_my_pull_requests; for your review requests use list_my_review_requests.",
+    inputSchema: {
+      workspace: slug,
+      state: z.enum(["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]).optional().describe("PR state; omit for all states"),
+      author_uuid: uuidArg.optional().describe("Only PRs by this author (Bitbucket user UUID)"),
+      reviewer_uuid: uuidArg.optional().describe("Only PRs this user is a reviewer on (includes already-approved reviews)"),
+      title_contains: z.string().min(1).max(255).optional().describe("Text the PR title must contain, e.g. a Jira key such as PROJ-123"),
+      source_branch: z.string().min(1).max(255).optional().describe("Exact source branch name"),
+      destination_branch: z.string().min(1).max(255).optional().describe("Exact destination branch name"),
+      draft: z.boolean().optional().describe("false: no drafts; true: only drafts; omit: both"),
+      limit: limitArg,
+    },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, state, limit, ...filters }) =>
+    ok(await scanWorkspacePullRequests(workspace, { q: buildPullRequestQuery(filters), states: state ? [state] : ["OPEN", "MERGED", "DECLINED", "SUPERSEDED"], limit: clampLimit(limit) }))
+  )
+);
+
+server.registerTool(
+  "list_my_pull_requests",
+  {
+    title: "List my pull requests",
+    description: "List pull requests YOU authored in a workspace (one request, newest first as Bitbucket orders them). Defaults to OPEN. (Calls GET /user, so it needs the token's account read scope.)",
+    inputSchema: {
+      workspace: slug,
+      state: z.enum(["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]).optional().describe("PR state (default OPEN)"),
+      draft: z.boolean().optional().describe("false: no drafts; true: only drafts; omit: both"),
+      limit: limitArg,
+    },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, state, draft, limit }) => {
+    const me = await getCurrentUser();
+    const { values, has_more } = await bbGetAll(`/workspaces/${enc(workspace)}/pullrequests/${enc(me.uuid)}`, { params: { state: state || "OPEN" }, limit: clampLimit(limit) });
+    const prs = values.filter((p) => draft === undefined || Boolean(p.draft) === draft);
+    return ok({ count: prs.length, has_more, pull_requests: prs.map((p) => ({ repository: p.destination?.repository?.full_name, ...prSummary(p) })) });
+  })
+);
+
+server.registerTool(
+  "list_my_review_requests",
+  {
+    title: "List my review requests",
+    description:
+      "List pull requests in a workspace where YOU are a reviewer (including ones you already approved). Defaults to OPEN. Like list_workspace_pull_requests it asks the most recently updated repositories one by one — see 'repos_scanned' and 'has_more'. (Calls GET /user, so it needs the token's account read scope.)",
+    inputSchema: {
+      workspace: slug,
+      state: z.enum(["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]).optional().describe("PR state (default OPEN)"),
+      draft: z.boolean().optional().describe("false: no drafts; true: only drafts; omit: both"),
+      limit: limitArg,
+    },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, state, draft, limit }) => {
+    const me = await getCurrentUser();
+    return ok(await scanWorkspacePullRequests(workspace, { q: buildPullRequestQuery({ reviewer_uuid: me.uuid, draft }), states: [state || "OPEN"], limit: clampLimit(limit) }));
+  })
+);
+
+server.registerTool(
+  "list_pipelines",
+  {
+    title: "List pipelines",
+    description:
+      "List Bitbucket Pipelines runs for a repository, newest first by default. Filter by branch/tag, commit, trigger, or status. Each run has a build_number and a uuid — either is the 'pipeline' argument of get_pipeline, list_pipeline_steps, and the step tools. (Needs the token's pipeline read scope.)",
+    inputSchema: {
+      workspace: slug,
+      repo: slug,
+      ref_type: z.enum(["branch", "tag", "annotated_tag"]).optional().describe("Filter by target ref type"),
+      ref_name: nameArg.optional().describe("Filter by target ref name, e.g. 'main'"),
+      branch: nameArg.optional().describe("Filter by target branch"),
+      commit: commitHash.optional().describe("Filter by target commit hash"),
+      trigger_type: z.string().optional().describe("Filter by trigger, e.g. PUSH, MANUAL, SCHEDULED, PARENT_STEP"),
+      status: z.string().optional().describe("Filter by status, e.g. PENDING, BUILDING, PASSED, FAILED, STOPPED"),
+      sort: z.string().optional().describe("Sort field (default '-created_on')"),
+      limit: limitArg,
+    },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, ref_type, ref_name, branch, commit, trigger_type, status, sort, limit }) => {
+    const params = {
+      sort: sort || "-created_on",
+      "target.ref_type": ref_type?.toUpperCase(),
+      "target.ref_name": ref_name,
+      "target.branch": branch,
+      "target.commit.hash": commit,
+      trigger_type,
+      status,
+    };
+    const { values, has_more } = await bbGetAll(`${repoPath(workspace, repo)}/pipelines`, { params, limit: clampLimit(limit) });
+    return ok({ count: values.length, has_more, pipelines: values.map(pipelineSummary) });
+  })
+);
+
+server.registerTool(
+  "get_pipeline",
+  {
+    title: "Get pipeline",
+    description: "Details for one pipeline run: state and result, target ref and commit, trigger, creator, and timing. 'pipeline' is the run's uuid or build number (from list_pipelines).",
+    inputSchema: { workspace: slug, repo: slug, pipeline: pipelineRef },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, pipeline }) => {
+    const p = await bbGet(`${repoPath(workspace, repo)}/pipelines/${enc(pipelineRefPath(pipeline))}`);
+    return ok({ ...pipelineSummary(p), url: p.build_number ? `https://bitbucket.org/${enc(workspace)}/${enc(repo)}/pipelines/results/${p.build_number}` : undefined });
+  })
+);
+
+server.registerTool(
+  "list_pipeline_steps",
+  {
+    title: "List pipeline steps",
+    description: "List the steps of a pipeline run, each with its uuid (the 'step' argument of get_pipeline_step, get_pipeline_step_log, and the test-report tools), name, state, result, and duration.",
+    inputSchema: { workspace: slug, repo: slug, pipeline: pipelineRef, limit: limitArg },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, pipeline, limit }) => {
+    const { values, has_more } = await bbGetAll(`${repoPath(workspace, repo)}/pipelines/${enc(pipelineRefPath(pipeline))}/steps`, { limit: clampLimit(limit) });
+    return ok({ count: values.length, has_more, steps: values.map(stepSummary) });
+  })
+);
+
+server.registerTool(
+  "get_pipeline_step",
+  {
+    title: "Get pipeline step",
+    description: "Details for one pipeline step: name, state, result, timing, and image.",
+    inputSchema: { workspace: slug, repo: slug, pipeline: pipelineRef, step: uuidArg.describe("Step UUID (from list_pipeline_steps)") },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, pipeline, step }) => {
+    const s = await bbGet(`${repoPath(workspace, repo)}/pipelines/${enc(pipelineRefPath(pipeline))}/steps/${enc(braceUuid(step))}`);
+    return ok(stepSummary(s));
+  })
+);
+
+server.registerTool(
+  "get_pipeline_step_log",
+  {
+    title: "Get pipeline step log",
+    description: `Read the log of a pipeline step. Returns the END of the log (at most 'max_chars', default ${MAX_LOG_CHARS.toLocaleString()}), cut at a line boundary, because a failure is usually at the bottom; a note states how much was withheld.`,
+    inputSchema: {
+      workspace: slug,
+      repo: slug,
+      pipeline: pipelineRef,
+      step: uuidArg.describe("Step UUID (from list_pipeline_steps)"),
+      max_chars: z.number().int().min(1).max(500_000).optional().describe(`Most characters to return from the end of the log (default ${MAX_LOG_CHARS})`),
+    },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, pipeline, step, max_chars }) => {
+    const raw = await bbGet(`${repoPath(workspace, repo)}/pipelines/${enc(pipelineRefPath(pipeline))}/steps/${enc(braceUuid(step))}/log`, { raw: true });
+    const { text, truncated, total_chars } = tailText(raw, max_chars ?? MAX_LOG_CHARS);
+    return okText(truncated ? `[bitbucket-mcp] Log is ${total_chars} characters; showing the last ${text.length}. Pass a larger max_chars to see more.\n\n${text}` : text);
+  })
+);
+
+server.registerTool(
+  "get_pipeline_step_test_report",
+  {
+    title: "Get pipeline step test report",
+    description: "Summary of the test results reported by a pipeline step (counts of tests, failures, errors, skips). A step that reported no tests answers found=false. Use list_pipeline_step_test_cases for the individual tests.",
+    inputSchema: { workspace: slug, repo: slug, pipeline: pipelineRef, step: uuidArg.describe("Step UUID (from list_pipeline_steps)") },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, pipeline, step }) => {
+    try {
+      const report = await bbGet(`${repoPath(workspace, repo)}/pipelines/${enc(pipelineRefPath(pipeline))}/steps/${enc(braceUuid(step))}/test_reports`);
+      return ok({ found: true, report: compact(report) });
+    } catch (e) {
+      if (e?.status === 404) return ok({ found: false, note: "This step reported no test results." });
+      throw e;
+    }
+  })
+);
+
+server.registerTool(
+  "list_pipeline_step_test_cases",
+  {
+    title: "List pipeline step test cases",
+    description: "List the individual test cases a pipeline step reported, with each one's name, status, and duration.",
+    inputSchema: { workspace: slug, repo: slug, pipeline: pipelineRef, step: uuidArg.describe("Step UUID (from list_pipeline_steps)"), limit: limitArg },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, pipeline, step, limit }) => {
+    const { values, has_more } = await bbGetAll(`${repoPath(workspace, repo)}/pipelines/${enc(pipelineRefPath(pipeline))}/steps/${enc(braceUuid(step))}/test_reports/test_cases`, { limit: clampLimit(limit) });
+    return ok({ count: values.length, has_more, test_cases: compact(values) });
+  })
+);
+
+server.registerTool(
+  "list_environments",
+  {
+    title: "List deployment environments",
+    description: "List a repository's deployment environments (for example Test, Staging, Production), each with its uuid (the 'environment' argument of get_environment and list_deployments). (Needs the token's pipeline read scope.)",
+    inputSchema: { workspace: slug, repo: slug, limit: limitArg },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, limit }) => {
+    const { values, has_more } = await bbGetAll(`${repoPath(workspace, repo)}/environments`, { limit: clampLimit(limit) });
+    return ok({ count: values.length, has_more, environments: compact(values) });
+  })
+);
+
+server.registerTool(
+  "get_environment",
+  {
+    title: "Get deployment environment",
+    description: "Details for one deployment environment, including its latest_deployment and latest_successful_deployment pointers.",
+    inputSchema: { workspace: slug, repo: slug, environment: uuidArg.describe("Environment UUID (from list_environments)") },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, environment }) => ok(compact(await bbGet(`${repoPath(workspace, repo)}/environments/${enc(braceUuid(environment))}`))))
+);
+
+server.registerTool(
+  "list_deployments",
+  {
+    title: "List deployments",
+    description:
+      "List a repository's deployments, newest first as Bitbucket orders them. Filter by environment UUID and/or state (for example COMPLETED, IN_PROGRESS, UNDEPLOYED). The filters are applied by this server over the deployments it fetched, so with a filter 'has_more' can be true even when 'count' is small. (Needs the token's pipeline read scope.)",
+    inputSchema: {
+      workspace: slug,
+      repo: slug,
+      environment: uuidArg.optional().describe("Only deployments to this environment (UUID from list_environments)"),
+      state: z.string().optional().describe("Only deployments in this state, e.g. COMPLETED, IN_PROGRESS, UNDEPLOYED"),
+      limit: limitArg,
+    },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, environment, state, limit }) => {
+    const want = clampLimit(limit);
+    const filtering = Boolean(environment || state);
+    const { values, has_more } = await bbGetAll(`${repoPath(workspace, repo)}/deployments`, { limit: filtering ? MAX_LIMIT : want });
+    const envUuid = environment ? braceUuid(environment).toLowerCase() : undefined;
+    const matched = values.filter((d) => (!envUuid || String(d.environment?.uuid).toLowerCase() === envUuid) && (!state || String(d.state?.name).toUpperCase() === state.toUpperCase()));
+    const shown = matched.slice(0, want);
+    return ok({ count: shown.length, has_more: has_more || matched.length > want, deployments: compact(shown) });
+  })
+);
+
+server.registerTool(
+  "get_deployment",
+  {
+    title: "Get deployment",
+    description: "Details for one deployment: its state, environment, release (commit and pipeline), and timing.",
+    inputSchema: { workspace: slug, repo: slug, deployment: uuidArg.describe("Deployment UUID (from list_deployments)") },
+    annotations: READ_ONLY_TOOL,
+  },
+  wrap(async ({ workspace, repo, deployment }) => ok(compact(await bbGet(`${repoPath(workspace, repo)}/deployments/${enc(braceUuid(deployment))}`))))
+);
+
 // ============================ WRITE TOOLS ============================
 // Every write below goes through bbWrite(), which enforces WRITE_ALLOWLIST.
 
@@ -1620,18 +2591,20 @@ server.registerTool(
       start_line: z.number().int().optional().describe("First line of a MULTI-LINE inline comment range (requires file_path and line; must be <= line)."),
       line_side: z.enum(["new", "old"]).optional().describe("Which side of the diff the line(s) refer to: 'new' (added, default) or 'old' (removed)."),
       parent_id: z.number().int().optional().describe("Reply to this existing comment id (from get_pull_request_comments). Replies inherit the parent's anchor — omit file_path/line."),
+      pending: z.boolean().optional().describe("Save the comment as a pending (draft) review comment, visible only to you until you submit the review in Bitbucket, instead of publishing it now. Default false."),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   /**
    * Post a comment (POST .../comments): general, inline (single or multi-line), or a reply.
    * @param {{ workspace: string, repo: string, pull_request_id: number, content: string, file_path?: string,
-   *   line?: number, start_line?: number, line_side?: "new"|"old", parent_id?: number }} args - Validated tool input.
-   * @returns {Promise<object>} the tool result: the new comment's id, parent/inline anchor, and URL; an isError result
+   *   line?: number, start_line?: number, line_side?: "new"|"old", parent_id?: number, pending?: boolean }} args - Validated tool input.
+   * @returns {Promise<object>} the tool result: the new comment's id, parent/inline anchor, `pending` (when true), and URL; an isError result
    *   for a reply that also passes an anchor, or a line without a file. buildInline errors propagate to wrap().
    */
-  wrap(async ({ workspace, repo, pull_request_id, content, file_path, line, start_line, line_side, parent_id }) => {
+  wrap(async ({ workspace, repo, pull_request_id, content, file_path, line, start_line, line_side, parent_id, pending }) => {
     const body = commentText(content);
+    if (pending) body.pending = true;
     if (parent_id !== undefined) {
       // Reply: inherits the parent's location. Inline anchoring is ignored.
       body.parent = { id: parent_id };
@@ -1647,6 +2620,7 @@ server.registerTool(
     return ok({
       id: created.id,
       created_on: created.created_on,
+      pending: created.pending || undefined,
       parent_id: created.parent?.id,
       inline: created.inline ? { path: created.inline.path, from: created.inline.from, to: created.inline.to, start_from: created.inline.start_from, start_to: created.inline.start_to } : undefined,
       url: created.links?.html?.href,
@@ -1983,6 +2957,285 @@ server.registerTool(
   })
 );
 
+// ===================== MORE WRITE TOOLS (Atlassian MCP parity) =====================
+
+server.registerTool(
+  "merge_pull_request",
+  {
+    title: "Merge a pull request",
+    description:
+      "MERGE an OPEN pull request. This changes the destination branch and cannot be undone from here. Check get_pull_request_mergeability first. " +
+      "Optional: 'merge_strategy' (the repository's settings may allow only some), 'message' (the merge commit message), 'close_source_branch' (delete the source branch after merging; if omitted the PR's own setting is kept). " +
+      "The tool reads the PR first and refuses one that isn't OPEN. A 409 means a conflict or a failed merge check; a timeout (555) means check get_pull_request before retrying.",
+    inputSchema: {
+      workspace: slug,
+      repo: slug,
+      pull_request_id: z.number().int(),
+      merge_strategy: z.enum(MERGE_STRATEGIES).optional().describe("How to merge (default: the repository's default strategy)"),
+      message: z.string().min(1).optional().describe("Merge commit message"),
+      close_source_branch: z.boolean().optional().describe("Delete the source branch after merging (default: the PR's own setting)"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  /**
+   * Merge an open PR (POST .../merge). Reads the PR first, and always sends
+   * close_source_branch (the PR's own value unless overridden), because Bitbucket
+   * overwrites that setting with `false` when the merge request has no body.
+   * @param {{ workspace: string, repo: string, pull_request_id: number, merge_strategy?: string,
+   *   message?: string, close_source_branch?: boolean }} args - Validated tool input.
+   * @returns {Promise<object>} the tool result: the merged PR's summary and merge commit hash; an isError
+   *   result for a PR that isn't OPEN or a merge that timed out. Other failures (409 conflict, 403) propagate to wrap().
+   */
+  wrap(async ({ workspace, repo, pull_request_id, merge_strategy, message, close_source_branch }) => {
+    const path = `${repoPath(workspace, repo)}/pullrequests/${pull_request_id}`;
+    const pr = await bbGet(path);
+    if (pr.state !== PR_STATE_OPEN) return fail(`PR #${pull_request_id} is ${pr.state}; only OPEN pull requests can be merged.`);
+    const body = { close_source_branch: close_source_branch ?? Boolean(pr.close_source_branch) };
+    if (message !== undefined) body.message = message;
+    if (merge_strategy !== undefined) body.merge_strategy = merge_strategy;
+    let merged;
+    try {
+      merged = await bbWrite("POST", `${path}/merge`, { body });
+    } catch (e) {
+      if (e?.status === 555) {
+        return fail(`[bitbucket-mcp] ${e.message}\nBitbucket timed out while merging. The merge may or may not have completed: check get_pull_request for PR #${pull_request_id} before retrying.`);
+      }
+      throw e;
+    }
+    if (!merged || typeof merged !== "object" || merged.id === undefined) {
+      return ok({ pull_request_id, result: "merge requested", note: "Bitbucket answered without the pull request. Check get_pull_request for its state." });
+    }
+    return ok({ ...prSummary(merged), merge_commit: merged.merge_commit?.hash, close_source_branch: merged.close_source_branch });
+  })
+);
+
+server.registerTool(
+  "decline_pull_request",
+  {
+    title: "Decline a pull request",
+    description:
+      "DECLINE (close without merging) an OPEN pull request, optionally with a 'message' explaining why. Bitbucket may not let you reopen a declined PR, so be sure. The tool reads the PR first and refuses one that isn't OPEN.",
+    inputSchema: {
+      workspace: slug,
+      repo: slug,
+      pull_request_id: z.number().int(),
+      message: z.string().min(1).optional().describe("Why the PR is being declined"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  /**
+   * Decline an open PR (POST .../decline).
+   * @param {{ workspace: string, repo: string, pull_request_id: number, message?: string }} args - Validated tool input.
+   * @returns {Promise<object>} the tool result: the declined PR's summary; an isError result for a PR that isn't OPEN
+   *   or a decline that timed out. Other failures propagate to wrap().
+   */
+  wrap(async ({ workspace, repo, pull_request_id, message }) => {
+    const path = `${repoPath(workspace, repo)}/pullrequests/${pull_request_id}`;
+    const pr = await bbGet(path);
+    if (pr.state !== PR_STATE_OPEN) return fail(`PR #${pull_request_id} is ${pr.state}; only OPEN pull requests can be declined.`);
+    let declined;
+    try {
+      declined = await bbWrite("POST", `${path}/decline`, message === undefined ? {} : { body: { message } });
+    } catch (e) {
+      if (e?.status === 555) {
+        return fail(`[bitbucket-mcp] ${e.message}\nBitbucket timed out while declining. Check get_pull_request for PR #${pull_request_id} before retrying.`);
+      }
+      throw e;
+    }
+    if (!declined || typeof declined !== "object" || declined.id === undefined) {
+      return ok({ pull_request_id, result: "decline requested", note: "Bitbucket answered without the pull request. Check get_pull_request for its state." });
+    }
+    return ok(prSummary(declined));
+  })
+);
+
+server.registerTool(
+  "create_pull_request_task",
+  {
+    title: "Create a pull request task",
+    description: "Add a task (a checkbox item that can block merging) to a pull request. Pass 'comment_id' to hang it off an existing comment. Resolve or reopen it later with set_pull_request_task_state.",
+    inputSchema: {
+      workspace: slug,
+      repo: slug,
+      pull_request_id: z.number().int(),
+      content: z.string().min(1).describe("The task text"),
+      comment_id: z.number().int().min(1).optional().describe("Anchor the task to this comment (an id from get_pull_request_comments)"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  /**
+   * Create a PR task (POST .../tasks).
+   * @param {{ workspace: string, repo: string, pull_request_id: number, content: string, comment_id?: number }} args - Validated tool input.
+   * @returns {Promise<object>} the tool result: the new task's summary.
+   */
+  wrap(async ({ workspace, repo, pull_request_id, content, comment_id }) => {
+    const body = { content: { raw: content } };
+    if (comment_id !== undefined) body.comment = { id: comment_id };
+    const created = await bbWrite("POST", `${repoPath(workspace, repo)}/pullrequests/${pull_request_id}/tasks`, { body });
+    return ok(taskSummary(created));
+  })
+);
+
+server.registerTool(
+  "set_pull_request_task_state",
+  {
+    title: "Resolve or reopen a pull request task",
+    description: "Set a pull request task to RESOLVED or UNRESOLVED (get task ids from list_pull_request_tasks). Only the state changes, never the text. Setting the state a task already has reports that and sends no write.",
+    inputSchema: {
+      workspace: slug,
+      repo: slug,
+      pull_request_id: z.number().int(),
+      task_id: z.number().int().min(1),
+      state: z.enum(TASK_STATES).describe("RESOLVED to tick it off, UNRESOLVED to reopen it"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  /**
+   * Set a PR task's state (PUT .../tasks/{tid}), after reading it so a no-op sends no write.
+   * @param {{ workspace: string, repo: string, pull_request_id: number, task_id: number, state: "RESOLVED"|"UNRESOLVED" }} args - Validated tool input.
+   * @returns {Promise<object>} the tool result: `{ result, task }`.
+   */
+  wrap(async ({ workspace, repo, pull_request_id, task_id, state }) => {
+    const path = `${repoPath(workspace, repo)}/pullrequests/${pull_request_id}/tasks/${task_id}`;
+    const task = await bbGet(path);
+    if (task.state === state) return ok({ result: `already ${state}`, task: taskSummary(task) });
+    const updated = await bbWrite("PUT", path, { body: { state } });
+    return ok({ result: state === "RESOLVED" ? "resolved" : "reopened", task: taskSummary(updated && typeof updated === "object" ? updated : { ...task, state }) });
+  })
+);
+
+server.registerTool(
+  "create_branch",
+  {
+    title: "Create a branch",
+    description:
+      "Create a new branch pointing at 'target': a commit hash, or the name of an existing branch or tag (looked up first as a branch, then as a tag). It cannot delete or move a branch. " +
+      "Typical flow: create_branch, then create_commit onto it, then create_pull_request. (Needs the token's repository write scope.)",
+    inputSchema: {
+      workspace: slug,
+      repo: slug,
+      name: nameArg.describe("Name of the new branch, e.g. 'feature/x'"),
+      target: nameArg.describe("Commit hash, or an existing branch or tag name, to branch from"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  /**
+   * Resolve `target` to a commit hash and create the branch (POST .../refs/branches).
+   * @param {{ workspace: string, repo: string, name: string, target: string }} args - Validated tool input.
+   * @returns {Promise<object>} the tool result: the new branch's summary and what it was created from. An unknown
+   *   target errors before any write; a name that already exists is Bitbucket's error, propagated to wrap().
+   */
+  wrap(async ({ workspace, repo, name, target }) => {
+    const hash = await resolveCommitish(workspace, repo, target);
+    const created = await bbWrite("POST", `${repoPath(workspace, repo)}/refs/branches`, { body: { name, target: { hash } } });
+    return ok({ ...branchSummary(created && typeof created === "object" ? created : { name, target: { hash } }), created_from: target, base_commit: hash });
+  })
+);
+
+server.registerTool(
+  "create_commit",
+  {
+    title: "Create a commit",
+    description:
+      "Create ONE commit on a branch from text files: 'files' maps repo-relative paths to their full new contents (an existing file is replaced, a new path is added). " +
+      "It cannot delete files, upload binaries, override the author, or push several commits. 'branch' is required (create it with create_branch first; to commit to an existing branch, pass its name). " +
+      `Limits: at most ${MAX_COMMIT_FILES} files and ${MAX_COMMIT_BYTES / (1024 * 1024)} MiB of contents; a file named exactly message, branch, parents, author or files at the repo root can't be written. ` +
+      "Bitbucket's branch permissions still apply (a protected branch refuses the commit). Returns the branch's new head hash. (Needs the token's repository write scope.)",
+    inputSchema: {
+      workspace: slug,
+      repo: slug,
+      message: z.string().min(1).describe("Commit message"),
+      branch: nameArg.describe("Branch to commit onto"),
+      files: z.record(z.string(), z.string()).describe('Map of repo-relative file path to full file content, e.g. { "src/app.ts": "console.log(1)" }'),
+      parents: z.array(commitHash).max(1).optional().describe("Parent commit hash (advanced; omit to commit on top of the branch tip). Bitbucket accepts only one."),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  /**
+   * Validate the files, POST them as one multipart commit (POST .../src), then read the branch back.
+   * @param {{ workspace: string, repo: string, message: string, branch: string, files: Record<string, string>,
+   *   parents?: string[] }} args - Validated tool input.
+   * @returns {Promise<object>} the tool result: the branch, the paths written, and (when the read-back works)
+   *   the new head commit. An unsafe path, too many files, or too much content errors before any write.
+   */
+  wrap(async ({ workspace, repo, message, branch, files, parents }) => {
+    const entries = Object.entries(files);
+    if (!entries.length) return fail("files must name at least one path.");
+    if (entries.length > MAX_COMMIT_FILES) return fail(`Too many files (${entries.length}); one commit takes at most ${MAX_COMMIT_FILES}.`);
+    const bad = entries.find(([p]) => !isSafeCommitPath(p));
+    if (bad) {
+      return fail(`"${bad[0]}" isn't a path this tool can write: use a relative repo path with no '.', '..', empty or backslash parts, and not message/branch/parents/author/files at the root.`);
+    }
+    const bytes = entries.reduce((n, [, c]) => n + Buffer.byteLength(c), 0);
+    if (bytes > MAX_COMMIT_BYTES) return fail(`Files total ${bytes} bytes; one commit takes at most ${MAX_COMMIT_BYTES}.`);
+    const form = new FormData();
+    form.append(COMMIT_FIELD.MESSAGE, message);
+    form.append(COMMIT_FIELD.BRANCH, branch);
+    if (parents?.length) form.append(COMMIT_FIELD.PARENTS, parents[0]);
+    for (const [p, content] of entries) form.append(p, content);
+    await bbWrite("POST", `${repoPath(workspace, repo)}/src`, { body: form });
+    let head;
+    try {
+      head = await bbGet(`${repoPath(workspace, repo)}/refs/branches/${enc(branch)}`);
+    } catch {
+      /* best effort: the commit was accepted even if the read-back fails */
+    }
+    return ok({
+      branch,
+      files: entries.map(([p]) => p),
+      commit: head?.target?.hash,
+      ...(head ? {} : { note: "Bitbucket accepted the commit but the branch head could not be read back; check list_commits." }),
+    });
+  })
+);
+
+server.registerTool(
+  "run_pipeline",
+  {
+    title: "Run a pipeline",
+    description:
+      "START a Bitbucket Pipelines run on a branch or tag, optionally pinned to a commit. This runs the CI/CD definition in bitbucket-pipelines.yml on that ref — which can build, test, or DEPLOY — so be sure of the ref. " +
+      "Omit 'selector_type' to run the ref's default pipeline. For a manually triggered pipeline set selector_type 'custom' and selector_pattern to the exact name under 'custom:' in bitbucket-pipelines.yml (omitting it for a custom-only pipeline fails with 'bitbucket-pipelines.yml not found'); for pull-request pipelines use selector_type 'pull-requests' and selector_pattern '**'. " +
+      "'variables' are passed to this run; mark secrets with secured true. This tool cannot stop a pipeline or change pipeline settings. (Needs the token's pipeline write scope.) Follow the run with get_pipeline.",
+    inputSchema: {
+      workspace: slug,
+      repo: slug,
+      ref_type: z.enum(PIPELINE_REF_TYPES).describe("'branch' or 'tag'"),
+      ref_name: nameArg.describe("Branch or tag name, e.g. 'main'"),
+      commit: commitHash.optional().describe("Run against this commit of the ref instead of its latest"),
+      selector_type: z.enum(PIPELINE_SELECTOR_TYPES).optional().describe("Which pipeline definition to run (default: the ref's default pipeline)"),
+      selector_pattern: z.string().min(1).optional().describe("The pipeline's name or pattern (required for 'custom')"),
+      variables: z
+        .array(z.object({ key: z.string().min(1), value: z.string(), secured: z.boolean().optional() }))
+        .max(MAX_PIPELINE_VARIABLES)
+        .optional()
+        .describe("Variables for this run, e.g. [{ key: 'ENV', value: 'staging' }]. secured true masks the value."),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  /**
+   * Start a pipeline run (POST .../pipelines).
+   * @param {{ workspace: string, repo: string, ref_type: "branch"|"tag", ref_name: string, commit?: string,
+   *   selector_type?: string, selector_pattern?: string, variables?: Array<{ key: string, value: string, secured?: boolean }> }} args - Validated tool input.
+   * @returns {Promise<object>} the tool result: the new run's summary and its web URL (variable values are never echoed);
+   *   an isError result for a selector that is missing its type or its pattern.
+   */
+  wrap(async ({ workspace, repo, ref_type, ref_name, commit, selector_type, selector_pattern, variables }) => {
+    if (selector_pattern !== undefined && selector_type === undefined) return fail("selector_pattern needs selector_type.");
+    if (selector_type === "custom" && selector_pattern === undefined) return fail("selector_type 'custom' needs selector_pattern (the pipeline's name).");
+    const target = { type: "pipeline_ref_target", ref_type, ref_name };
+    if (commit !== undefined) target.commit = { type: "commit", hash: commit };
+    if (selector_type !== undefined) target.selector = { type: selector_type, ...(selector_pattern !== undefined ? { pattern: selector_pattern } : {}) };
+    const body = { target };
+    if (variables?.length) body.variables = variables.map((v) => ({ key: v.key, value: v.value, ...(v.secured !== undefined ? { secured: v.secured } : {}) }));
+    const run = await bbWrite("POST", `${repoPath(workspace, repo)}/pipelines`, { body });
+    return ok({
+      ...pipelineSummary(run),
+      url: run?.build_number ? `https://bitbucket.org/${enc(workspace)}/${enc(repo)}/pipelines/results/${run.build_number}` : undefined,
+    });
+  })
+);
+
 // Connect to stdio only when run directly (`node server.js` or via the npm bin
 // symlink). When imported by a test, this is skipped so the module loads without
 // holding the transport open. realpathSync resolves the bin symlink to this file.
@@ -1997,5 +3250,5 @@ const invokedDirectly = (() => {
 if (invokedDirectly) {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  process.stderr.write("[bitbucket-mcp] MCP server running (read + PR comment/thread/review/create/update + image upload tools).\n");
+  process.stderr.write("[bitbucket-mcp] MCP server running (read + PR comment/thread/review/create/update/merge/decline/task + branch/commit/pipeline + image upload tools).\n");
 }

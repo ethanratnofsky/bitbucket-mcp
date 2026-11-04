@@ -37,6 +37,7 @@ let collisions;
  */
 const reset = () => {
   requests = [];
+  parity = freshParity();
   downloads = new Set();
   collisions = 0;
   const base = {
@@ -76,6 +77,177 @@ const reply = (status, body) =>
  */
 const byRef = (r) => [ALICE, BOB].find((u) => u.uuid === r.uuid || u.account_id === r.account_id) ?? { account_id: r.account_id };
 
+// ---------------------------------------------------------------------------
+// Fake endpoints for the tools added for parity with the Atlassian MCP server.
+// They live under repo "tools" (plus /user, /user/workspaces, /workspaces/acme,
+// and the repos "docs" and "locked" that the workspace-wide PR search visits),
+// so they never overlap the "app" fixtures above.
+// ---------------------------------------------------------------------------
+const ME = { uuid: "{cccccccc-0000-0000-0000-000000000003}", account_id: "557058:me", display_name: "Me" };
+const H1 = "1111111111111111111111111111111111111111";
+const H2 = "2222222222222222222222222222222222222222";
+const P1 = "{dddddddd-0000-0000-0000-00000000000d}";
+const S1 = "{eeeeeeee-0000-0000-0000-00000000000e}";
+const S2 = "{ffffffff-0000-0000-0000-00000000000f}";
+const ENV1 = "{11111111-0000-0000-0000-0000000000e1}";
+const ENV2 = "{22222222-0000-0000-0000-0000000000e2}";
+const DEP1 = "{33333333-0000-0000-0000-0000000000d1}";
+const T_PATH = "/2.0/repositories/acme/tools";
+const REPO_ARGS = { workspace: "acme", repo: "tools" };
+const REPO_PREFIX = { type: "repository", full_name: "acme/tools" };
+
+/** @type {{ prs: Record<number, any>, tasks: Record<number, any> }} */
+let parity;
+/**
+ * Fresh state for the "tools" repo: PR 7 open (close_source_branch true), 8 merged,
+ * 9 open and draft (its merge/decline "time out" with a 555). Task 11 is open, 12 resolved.
+ * @returns {{ prs: Record<number, any>, tasks: Record<number, any> }} the state.
+ */
+const freshParity = () => {
+  const pr = (id, extra) => ({
+    id,
+    title: `PR ${id}`,
+    state: "OPEN",
+    draft: false,
+    close_source_branch: true,
+    author: { display_name: "Me" },
+    source: { branch: { name: "feature/x" } },
+    destination: { branch: { name: "main" }, repository: REPO_PREFIX },
+    updated_on: `2026-0${id < 9 ? id : 3}-01T00:00:00Z`,
+    links: { html: { href: `https://bitbucket.org/acme/tools/pull-requests/${id}` } },
+    ...extra,
+  });
+  return {
+    prs: { 7: pr(7), 8: pr(8, { state: "MERGED" }), 9: pr(9, { draft: true }) },
+    tasks: {
+      11: { id: 11, state: "UNRESOLVED", content: { raw: "fix it" }, comment: { id: 3 }, creator: { display_name: "Bob" } },
+      12: { id: 12, state: "RESOLVED", content: { raw: "done" }, creator: { display_name: "Bob" }, resolved_by: { display_name: "Me" } },
+    },
+  };
+};
+
+const pipelineFixture = (n, state, result) => ({
+  uuid: n === 42 ? P1 : "{99999999-0000-0000-0000-000000000043}",
+  build_number: n,
+  state: { name: state, result: result ? { name: result } : undefined },
+  target: { ref_type: "branch", ref_name: "main", commit: { hash: H1 } },
+  trigger: { name: "PUSH" },
+  creator: { display_name: "Me" },
+  created_on: "2026-01-01T00:00:00Z",
+  build_seconds_used: 60,
+});
+const stepFixture = (uuid, name) => ({ uuid, name, state: { name: "COMPLETED", result: { name: "FAILED" } }, duration_in_seconds: 12, image: { name: "node:20" } });
+const commitFixture = (hash, message) => ({
+  hash,
+  message,
+  author: { raw: "Ann <ann@example.com>", user: { display_name: "Ann" } },
+  date: "2026-01-02T00:00:00Z",
+  parents: [{ hash: H1 }],
+  links: { html: { href: `https://bitbucket.org/acme/tools/commits/${hash}` }, self: { href: "x" } },
+});
+const branchFixture = (name, hash) => ({ name, target: { hash, date: "2026-01-02T00:00:00Z", message: "head\nmore", author: { raw: "Ann <a@x>" } } });
+
+/**
+ * Answer the parity endpoints; anything else returns undefined so the fake falls through.
+ * @param {string} method - HTTP method.
+ * @param {string} path - Request path including /2.0.
+ * @param {any} [body] - Parsed JSON body or the form summary.
+ * @returns {Response|undefined} the fake response, or undefined for a path this doesn't own.
+ */
+const parityRoute = (method, path, body) => {
+  const enc = encodeURIComponent;
+  if (path === "/2.0/user" && method === "GET") return reply(200, ME);
+  if (path === "/2.0/user/workspaces" && method === "GET") {
+    return reply(200, { values: [{ administrator: true, workspace: { slug: "acme", name: "Acme", uuid: "{w1}" } }, { administrator: false, workspace: { slug: "other", name: "Other", uuid: "{w2}" } }] });
+  }
+  if (path === "/2.0/workspaces/acme" && method === "GET") {
+    return reply(200, { slug: "acme", uuid: "{w1}", name: "Acme", is_private: true, created_on: "2020-01-01", links: { html: { href: "https://bitbucket.org/acme/" } } });
+  }
+  if (path === `/2.0/workspaces/acme/pullrequests/${enc(ME.uuid)}` && method === "GET") return reply(200, { values: [parity.prs[7], parity.prs[9]] });
+  if (path === "/2.0/repositories/acme" && method === "GET") return reply(200, { values: [{ slug: "tools" }, { slug: "docs" }, { slug: "locked" }] });
+  if (path === "/2.0/repositories/acme/docs/pullrequests" && method === "GET") {
+    return reply(200, { values: [{ id: 1, title: "docs PR", state: "OPEN", updated_on: "2026-12-01T00:00:00Z", destination: { repository: { full_name: "acme/docs" }, branch: { name: "main" } } }] });
+  }
+  if (path === "/2.0/repositories/acme/locked/pullrequests") return reply(403, { error: { message: "no access" } });
+  if (path === "/2.0/repositories/acme/app/pullrequests/42/comments" && method === "POST") return reply(201, { id: 500, pending: body.pending, created_on: "2026-01-01" });
+  if (!path.startsWith(T_PATH)) return undefined;
+
+  const d = decodeURIComponent(path.slice(T_PATH.length));
+  let m;
+  if (d === "" && method === "GET") {
+    return reply(200, { full_name: "acme/tools", slug: "tools", uuid: "{r1}", name: "Tools", workspace: { slug: "acme" }, project: { key: "P", name: "Proj" }, mainbranch: { name: "main" }, size: 5, scm: "git", links: { clone: [{ name: "https", href: "https://bitbucket.org/acme/tools.git" }], html: { href: "https://bitbucket.org/acme/tools" } } });
+  }
+  // --- pull requests
+  if (d === "/pullrequests" && method === "GET") return reply(200, { values: [parity.prs[7], parity.prs[8]] });
+  if ((m = d.match(/^\/pullrequests\/(\d+)$/)) && method === "GET") return parity.prs[m[1]] ? reply(200, parity.prs[m[1]]) : reply(404, { error: { message: "no PR" } });
+  if ((m = d.match(/^\/pullrequests\/(\d+)\/(merge|decline)$/)) && method === "POST") {
+    if (m[1] === "9") return reply(555, { error: { message: "timeout" } });
+    const done = Object.assign(parity.prs[m[1]], { state: m[2] === "merge" ? "MERGED" : "DECLINED" }, m[2] === "merge" ? { merge_commit: { hash: H2 }, close_source_branch: body?.close_source_branch } : {});
+    return reply(200, done);
+  }
+  if (d === "/pullrequests/7/mergeability/checks" && method === "GET") {
+    return reply(200, {
+      size: 3,
+      values: [
+        { type: "pullrequest_state_check", status: "PASSED", required: true, blocking: false },
+        { type: "standard_merge_check", status: "FAILED", required: true, blocking: true, check: { kind: "minimum_approvals" }, links: { x: 1 } },
+        { type: "custom_on_merge_check", status: "PENDING", required: true, blocking: false },
+      ],
+    });
+  }
+  if (d === "/pullrequests/7/tasks") {
+    if (method === "GET") return reply(200, { values: Object.values(parity.tasks) });
+    if (method === "POST") return reply(201, { id: 13, state: "UNRESOLVED", content: body.content, comment: body.comment, creator: { display_name: "Me" } });
+  }
+  if ((m = d.match(/^\/pullrequests\/7\/tasks\/(\d+)$/))) {
+    const t = parity.tasks[m[1]];
+    if (!t) return reply(404, { error: { message: "no task" } });
+    if (method === "GET") return reply(200, t);
+    if (method === "PUT") return reply(200, Object.assign(t, body));
+  }
+  // --- branches, tags, commits
+  if (d === "/refs/branches" && method === "POST") return reply(201, { name: body.name, target: { hash: body.target.hash } });
+  if ((m = d.match(/^\/refs\/branches\/(.+)$/)) && method === "GET") {
+    const known = { main: H1, dev: H2, "feature/x": H2, deadbeef: H1 };
+    return known[m[1]] ? reply(200, branchFixture(m[1], known[m[1]])) : reply(404, { error: { message: "no branch" } });
+  }
+  if ((m = d.match(/^\/refs\/tags\/(.+)$/)) && method === "GET") return m[1] === "v1" ? reply(200, { name: "v1", target: { hash: H2 } }) : reply(404, { error: { message: "no tag" } });
+  if (d === "/src" && method === "POST") return new Response(null, { status: 201 });
+  if (d === "/commits" && method === "GET") return reply(200, { values: [commitFixture(H2, "second\nbody"), commitFixture(H1, "first")] });
+  if ((m = d.match(/^\/commit\/([0-9a-f]+)$/)) && method === "GET") return reply(200, commitFixture(m[1], "full message\n\nwith body"));
+  if (/^\/commit\/[0-9a-f]+\/pullrequests$/.test(d)) return reply(200, { values: [parity.prs[7]] });
+  if (/^\/commit\/[0-9a-f]+\/reports$/.test(d)) return reply(200, { values: [{ uuid: "{rep}", external_id: "lint", title: "Lint", result: "FAILED", links: { x: 1 } }] });
+  if (/^\/commit\/[0-9a-f]+\/reports\/lint$/.test(d)) return reply(200, { uuid: "{rep}", external_id: "lint", title: "Lint", result: "FAILED", details: "3 problems" });
+  if (/^\/commit\/[0-9a-f]+\/reports\/lint\/annotations$/.test(d)) return reply(200, { values: [{ external_id: "a1", path: "src/a.js", line: 4, summary: "unused", links: { x: 1 } }] });
+  if (d === "/effective-default-reviewers") {
+    return reply(200, { values: [{ reviewer_type: "repository", user: ALICE }, { reviewer_type: "project", user: ME }] });
+  }
+  // --- pipelines
+  if (d === "/pipelines" && method === "GET") return reply(200, { values: [pipelineFixture(43, "COMPLETED", "FAILED"), pipelineFixture(42, "COMPLETED", "SUCCESSFUL")] });
+  if (d === "/pipelines" && method === "POST") return reply(201, { ...pipelineFixture(44, "PENDING"), target: body.target });
+  if (d === "/pipelines/42" || d === `/pipelines/${P1}`) return reply(200, pipelineFixture(42, "COMPLETED", "SUCCESSFUL"));
+  if (/^\/pipelines\/[^/]+\/steps$/.test(d)) return reply(200, { values: [stepFixture(S1, "Test"), stepFixture(S2, "Build")] });
+  if (d.endsWith(`/steps/${S1}`)) return reply(200, stepFixture(S1, "Test"));
+  if (d.endsWith(`/steps/${S1}/log`)) return new Response(Array.from({ length: 200 }, (_, i) => `log line ${i}`).join("\n"), { status: 200 });
+  if (d.endsWith(`/steps/${S1}/test_reports`)) return reply(200, { number_of_test_cases: 3, number_of_failed_tests: 1, links: { x: 1 } });
+  if (d.endsWith(`/steps/${S2}/test_reports`)) return reply(404, { error: { message: "no reports" } });
+  if (d.endsWith(`/steps/${S1}/test_reports/test_cases`)) return reply(200, { values: [{ uuid: "{tc1}", name: "adds", status: "PASSED" }, { uuid: "{tc2}", name: "subtracts", status: "FAILED" }] });
+  // --- environments and deployments
+  if (d === "/environments") return reply(200, { values: [{ uuid: ENV1, name: "Test", links: { x: 1 } }, { uuid: ENV2, name: "Production" }] });
+  if (d === `/environments/${ENV1}`) return reply(200, { uuid: ENV1, name: "Test", latest_deployment: { uuid: DEP1 } });
+  if (d === "/deployments") {
+    return reply(200, {
+      values: [
+        { uuid: DEP1, state: { name: "COMPLETED" }, environment: { uuid: ENV1 } },
+        { uuid: "{44444444-0000-0000-0000-0000000000d2}", state: { name: "IN_PROGRESS" }, environment: { uuid: ENV2 } },
+        { uuid: "{55555555-0000-0000-0000-0000000000d3}", state: { name: "COMPLETED" }, environment: { uuid: ENV2 } },
+      ],
+    });
+  }
+  if (d === `/deployments/${DEP1}`) return reply(200, { uuid: DEP1, state: { name: "COMPLETED" }, environment: { uuid: ENV1 }, links: { x: 1 } });
+  return undefined;
+};
+
 /**
  * Fake Bitbucket: logs every request, then answers the PR, comment, and resolve
  * endpoints from the in-memory state that reset() builds. Anything else is a 500
@@ -89,11 +261,14 @@ globalThis.fetch = async (url, init = {}) => {
   const method = init.method || "GET";
   const isForm = init.body instanceof FormData;
   const body = isForm
-    ? { form: [...init.body.entries()].map(([k, v]) => [k, v.name, v.type, v.size]), content_type_header: init.headers?.["Content-Type"] ?? null }
+    ? { form: [...init.body.entries()].map(([k, v]) => (typeof v === "string" ? [k, v] : [k, v.name, v.type, v.size])), content_type_header: init.headers?.["Content-Type"] ?? null }
     : init.body
       ? JSON.parse(init.body)
       : undefined;
-  requests.push({ method, path: pathname, ...(body !== undefined ? { body } : {}) });
+  const query = new URL(url).search.slice(1);
+  requests.push({ method, path: pathname, ...(query ? { query } : {}), ...(body !== undefined ? { body } : {}) });
+  const parityHit = parityRoute(method, pathname, body);
+  if (parityHit) return parityHit;
   if (pathname === "/2.0/repositories/acme/app" && method === "GET") return reply(200, { links: { html: { href: "https://bitbucket.org/acme/app" } } });
   let d;
   if ((d = pathname.match(/^\/2\.0\/repositories\/acme\/app\/downloads\/([^/]+)$/)) && method === "GET") {
@@ -308,6 +483,269 @@ await refused("a .png that isn't a PNG", { file_path: join(dir, "fake.png") }, /
 await refused("a filename whose extension disagrees with the contents", { file_path: png, filename: "shot.jpg" }, /contents are image\/png/);
 await refused("a '..' workspace", { workspace: "..", file_path: png }, /slug/);
 rmSync(dir, { recursive: true, force: true });
+
+// ---------------------------------------------------------------------------
+// Tools added for parity with the Atlassian MCP server's Bitbucket tools.
+// ---------------------------------------------------------------------------
+const W = REPO_ARGS;
+const qs = (req) => new URLSearchParams(req?.query ?? "");
+const firstGet = (suffix) => requests.find((q) => q.method === "GET" && q.path.endsWith(suffix));
+const noRequest = (res) => [res.isError, requests.length];
+const BARE_S1 = S1.slice(1, -1);
+const ME_PATH = encodeURIComponent(ME.uuid);
+
+process.stdout.write("get_repository / get_workspace / list_workspaces:\n");
+r = await call("get_repository", W);
+check("returns identifiers, project, main branch, and clone URLs", [r.json?.full_name, r.json?.slug, r.json?.project, r.json?.mainbranch, r.json?.clone_urls], [
+  "acme/tools",
+  "tools",
+  { key: "P", name: "Proj" },
+  "main",
+  [{ name: "https", href: "https://bitbucket.org/acme/tools.git" }],
+]);
+r = await call("get_workspace", { workspace: "acme" });
+check("returns slug, uuid, name, and URL", [r.json?.slug, r.json?.uuid, r.json?.is_private, r.json?.url], ["acme", "{w1}", true, "https://bitbucket.org/acme/"]);
+r = await call("list_workspaces", {});
+check("lists workspaces with the administrator flag", r.json?.workspaces, [
+  { slug: "acme", name: "Acme", uuid: "{w1}", administrator: true },
+  { slug: "other", name: "Other", uuid: "{w2}", administrator: false },
+]);
+r = await call("list_workspaces", { administrator: true });
+check("administrator=true filters with q", qs(firstGet("/user/workspaces")).get("q"), "administrator=true");
+
+process.stdout.write("get_branch / list_commits / get_commit / list_commit_pull_requests:\n");
+r = await call("get_branch", { ...W, branch: "feature/x" });
+check("encodes the slash in the branch name", firstGet("/refs/branches/feature%2Fx")?.path, `${T_PATH}/refs/branches/feature%2Fx`);
+check("…and returns the head commit and its first message line", [r.json?.name, r.json?.target_hash, r.json?.head_message], ["feature/x", H2, "head"]);
+r = await call("get_branch", { ...W, branch: ".." });
+check("a '..' branch is refused before any request", noRequest(r), [true, 0]);
+r = await call("list_commits", { ...W, include: "feature/x", exclude: "main" });
+check("passes include and exclude", [qs(firstGet("/commits")).get("include"), qs(firstGet("/commits")).get("exclude")], ["feature/x", "main"]);
+check("lists commits with a one-line message", [r.json?.count, r.json?.commits?.map((c) => [c.hash, c.message])], [2, [[H2, "second"], [H1, "first"]]]);
+r = await call("list_commits", { ...W });
+check("include and exclude are optional", [qs(firstGet("/commits")).has("include"), qs(firstGet("/commits")).has("exclude")], [false, false]);
+r = await call("get_commit", { ...W, commit: "abc1234" });
+check("returns the whole message, author, and parents", [r.json?.hash, r.json?.message, r.json?.author, r.json?.parents], ["abc1234", "full message\n\nwith body", "Ann", [H1]]);
+r = await call("get_commit", { ...W, commit: "main" });
+check("a branch name where a hash belongs is refused before any request", noRequest(r), [true, 0]);
+r = await call("get_commit", { ...W, commit: "../x" });
+check("a traversal as a commit is refused before any request", noRequest(r), [true, 0]);
+r = await call("list_commit_pull_requests", { ...W, commit: H1 });
+check("lists the PRs with their repository", r.json?.pull_requests?.map((p) => [p.id, p.repository]), [[7, "acme/tools"]]);
+
+process.stdout.write("commit reports:\n");
+r = await call("list_commit_reports", { ...W, commit: H1 });
+check("lists reports without links", [r.json?.count, r.json?.reports], [1, [{ uuid: "{rep}", external_id: "lint", title: "Lint", result: "FAILED" }]]);
+r = await call("get_commit_report", { ...W, commit: H1, report_id: "lint" });
+check("gets one report by external id", [r.json?.title, r.json?.details], ["Lint", "3 problems"]);
+r = await call("list_commit_report_annotations", { ...W, commit: H1, report_id: "lint" });
+check("lists annotations without links", r.json?.annotations, [{ external_id: "a1", path: "src/a.js", line: 4, summary: "unused" }]);
+r = await call("get_commit_report", { ...W, commit: H1, report_id: ".." });
+check("a '..' report id is refused before any request", noRequest(r), [true, 0]);
+
+process.stdout.write("get_default_reviewers / get_pull_request_mergeability / list_pull_request_tasks:\n");
+r = await call("get_default_reviewers", { ...W });
+check("lists reviewers with their type", r.json?.reviewers?.map((x) => [x.account_id, x.reviewer_type]), [[ALICE.account_id, "repository"], [ME.account_id, "project"]]);
+check("…and doesn't call /user unless asked", requests.some((q) => q.path === "/2.0/user"), false);
+r = await call("get_default_reviewers", { ...W, exclude_current_user: true });
+check("exclude_current_user drops the authenticated user", r.json?.reviewers?.map((x) => x.account_id), [ALICE.account_id]);
+r = await call("get_pull_request_mergeability", { ...W, pull_request_id: 7 });
+check("reports the blocking checks only as blockers, without links", [r.json?.blocker_count, r.json?.blockers?.map((b) => b.check?.kind), r.json?.checks?.length, JSON.stringify(r.json).includes("links")], [1, ["minimum_approvals"], 3, false]);
+check("…and sends no q by default, and no note", [firstGet("/mergeability/checks")?.query, r.json?.note], [undefined, undefined]);
+check("…and sends no write", r.writes.length, 0);
+r = await call("get_pull_request_mergeability", { ...W, pull_request_id: 7, exclude_git_check: true, exclude_max_commits_behind: true });
+check("the exclusions become one BBQL q", qs(firstGet("/mergeability/checks")).get("q"), 'type!="git_mergeability_check" AND check.kind!="maximum_commits_behind"');
+check("…and the result warns that no blockers proves less", r.json?.note?.includes("does not establish"), true);
+r = await call("list_pull_request_tasks", { ...W, pull_request_id: 7 });
+check("lists tasks with state, text, and anchor", r.json?.tasks?.map((t) => [t.id, t.state, t.content, t.comment_id]), [[11, "UNRESOLVED", "fix it", 3], [12, "RESOLVED", "done", undefined]]);
+
+process.stdout.write("workspace-wide pull-request searches:\n");
+r = await call("list_workspace_pull_requests", { workspace: "acme" });
+check("merges the repos' PRs newest first", r.json?.pull_requests?.map((p) => [p.id, p.repository]), [[1, "acme/docs"], [8, "acme/tools"], [7, "acme/tools"]]);
+check("…counts the repo it couldn't read", [r.json?.repos_scanned, r.json?.repos_skipped, r.json?.has_more], [2, 1, false]);
+check("…asks for every state when none is given", qs(firstGet("/repositories/acme/tools/pullrequests")).getAll("state"), ["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]);
+r = await call("list_workspace_pull_requests", { workspace: "acme", state: "OPEN", reviewer_uuid: ME.uuid, title_contains: "PROJ-1", draft: false, limit: 2 });
+check("passes the filters as one BBQL q to each repo", qs(firstGet("/tools/pullrequests")).get("q"), `reviewers.uuid="${ME.uuid}" AND title ~ "PROJ-1" AND draft=false`);
+check("…with only the requested state", qs(firstGet("/tools/pullrequests")).getAll("state"), ["OPEN"]);
+check("…and cuts to the limit, saying there is more", [r.json?.pull_requests?.length, r.json?.has_more], [2, true]);
+r = await call("list_workspace_pull_requests", { workspace: "acme", author_uuid: "nope" });
+check("a malformed UUID is refused before any request", noRequest(r), [true, 0]);
+r = await call("list_my_pull_requests", { workspace: "acme" });
+check("asks for the authenticated user's PRs in the workspace, OPEN by default", [firstGet(`/pullrequests/${ME_PATH}`)?.path, qs(firstGet(`/pullrequests/${ME_PATH}`)).get("state")], [`/2.0/workspaces/acme/pullrequests/${ME_PATH}`, "OPEN"]);
+check("…and returns both when no draft filter", r.json?.pull_requests?.map((p) => p.id), [7, 9]);
+r = await call("list_my_pull_requests", { workspace: "acme", draft: false });
+check("draft=false drops drafts", r.json?.pull_requests?.map((p) => p.id), [7]);
+r = await call("list_my_pull_requests", { workspace: "acme", draft: true });
+check("draft=true keeps only drafts", r.json?.pull_requests?.map((p) => p.id), [9]);
+r = await call("list_my_review_requests", { workspace: "acme", draft: true });
+check("filters the repos' PRs to those where I am a reviewer", qs(firstGet("/tools/pullrequests")).get("q"), `reviewers.uuid="${ME.uuid}" AND draft=true`);
+check("…OPEN by default", qs(firstGet("/tools/pullrequests")).getAll("state"), ["OPEN"]);
+
+process.stdout.write("list_pull_requests (q):\n");
+r = await call("list_pull_requests", { ...W, q: 'title ~ "PR"' });
+check("passes q next to the default OPEN state", [qs(firstGet("/tools/pullrequests")).get("q"), qs(firstGet("/tools/pullrequests")).get("state"), r.json?.count], ['title ~ "PR"', "OPEN", 2]);
+r = await call("list_pull_requests", { ...W });
+check("sends no q when none is given", qs(firstGet("/tools/pullrequests")).has("q"), false);
+
+process.stdout.write("pipelines:\n");
+r = await call("list_pipelines", { ...W, ref_type: "branch", ref_name: "main", commit: H1, status: "FAILED", trigger_type: "PUSH" });
+const pq = qs(firstGet("/pipelines"));
+check("filters with Bitbucket's dotted query names, and sorts newest first", [pq.get("target.ref_type"), pq.get("target.ref_name"), pq.get("target.commit.hash"), pq.get("status"), pq.get("trigger_type"), pq.get("sort")], ["BRANCH", "main", H1, "FAILED", "PUSH", "-created_on"]);
+check("…and summarises each run", r.json?.pipelines?.map((p) => [p.build_number, p.state, p.result, p.ref_name, p.commit]), [[43, "COMPLETED", "FAILED", "main", H1], [42, "COMPLETED", "SUCCESSFUL", "main", H1]]);
+r = await call("get_pipeline", { ...W, pipeline: "42" });
+check("a build number goes in the path as it is", [firstGet("/pipelines/42")?.path, r.json?.url], [`${T_PATH}/pipelines/42`, "https://bitbucket.org/acme/tools/pipelines/results/42"]);
+r = await call("get_pipeline", { ...W, pipeline: P1.slice(1, -1) });
+check("a bare UUID gets braces (encoded) in the path", requests.find((q) => q.path.includes("/pipelines/"))?.path, `${T_PATH}/pipelines/${encodeURIComponent(P1)}`);
+for (const bad of ["../x", "42/steps", ""]) {
+  r = await call("get_pipeline", { ...W, pipeline: bad });
+  check(`pipeline "${bad}" is refused before any request`, noRequest(r), [true, 0]);
+}
+r = await call("list_pipeline_steps", { ...W, pipeline: "42" });
+check("lists steps with state and result", r.json?.steps?.map((s) => [s.uuid, s.name, s.result]), [[S1, "Test", "FAILED"], [S2, "Build", "FAILED"]]);
+r = await call("get_pipeline_step", { ...W, pipeline: "42", step: BARE_S1 });
+check("gets a step by bare UUID", [r.json?.name, r.json?.duration_in_seconds, r.json?.image], ["Test", 12, "node:20"]);
+r = await call("get_pipeline_step", { ...W, pipeline: "42", step: "nope" });
+check("a malformed step UUID is refused before any request", noRequest(r), [true, 0]);
+r = await call("get_pipeline_step_log", { ...W, pipeline: "42", step: S1 });
+check("a short log comes back whole", [r.isError, r.text.startsWith("log line 0\n"), r.text.endsWith("log line 199")], [false, true, true]);
+r = await call("get_pipeline_step_log", { ...W, pipeline: "42", step: S1, max_chars: 40 });
+check("a long log comes back from its END, with a note", [r.text.includes("showing the last"), r.text.endsWith("log line 199"), r.text.includes("log line 0\n")], [true, true, false]);
+r = await call("get_pipeline_step_test_report", { ...W, pipeline: "42", step: S1 });
+check("returns the test summary without links", [r.json?.found, r.json?.report], [true, { number_of_test_cases: 3, number_of_failed_tests: 1 }]);
+r = await call("get_pipeline_step_test_report", { ...W, pipeline: "42", step: S2 });
+check("a step with no test report answers found=false (not an error)", [r.isError, r.json?.found], [false, false]);
+r = await call("list_pipeline_step_test_cases", { ...W, pipeline: "42", step: S1 });
+check("lists test cases", r.json?.test_cases?.map((t) => [t.name, t.status]), [["adds", "PASSED"], ["subtracts", "FAILED"]]);
+
+process.stdout.write("environments and deployments:\n");
+r = await call("list_environments", { ...W });
+check("lists environments without links", r.json?.environments, [{ uuid: ENV1, name: "Test" }, { uuid: ENV2, name: "Production" }]);
+r = await call("get_environment", { ...W, environment: ENV1.slice(1, -1) });
+check("gets one environment by bare UUID, with its latest deployment", r.json?.latest_deployment, { uuid: DEP1 });
+r = await call("list_deployments", { ...W });
+check("lists every deployment when unfiltered", r.json?.count, 3);
+r = await call("list_deployments", { ...W, environment: ENV2 });
+check("filters by environment", r.json?.deployments?.map((d) => d.environment.uuid), [ENV2, ENV2]);
+r = await call("list_deployments", { ...W, state: "completed" });
+check("filters by state, ignoring case", r.json?.count, 2);
+r = await call("list_deployments", { ...W, environment: ENV2, state: "COMPLETED", limit: 1 });
+check("combines the filters and respects the limit", [r.json?.count, r.json?.deployments?.[0]?.uuid, r.json?.has_more], [1, "{55555555-0000-0000-0000-0000000000d3}", false]);
+r = await call("get_deployment", { ...W, deployment: DEP1 });
+check("gets one deployment without links", r.json, { uuid: DEP1, state: { name: "COMPLETED" }, environment: { uuid: ENV1 } });
+r = await call("get_deployment", { ...W, deployment: "x/y" });
+check("a malformed deployment UUID is refused before any request", noRequest(r), [true, 0]);
+
+process.stdout.write("merge_pull_request:\n");
+r = await call("merge_pull_request", { ...W, pull_request_id: 7 });
+check("sends the PR's own close_source_branch (the API overwrites it when the body is empty)", r.writes, [{ method: "POST", path: `${T_PATH}/pullrequests/7/merge`, body: { close_source_branch: true } }]);
+check("…and returns the merged PR and merge commit", [r.json?.state, r.json?.merge_commit], ["MERGED", H2]);
+r = await call("merge_pull_request", { ...W, pull_request_id: 7, merge_strategy: "squash", message: "Squash it", close_source_branch: false });
+check("sends strategy, message, and an overriding close_source_branch", r.writes[0]?.body, { close_source_branch: false, message: "Squash it", merge_strategy: "squash" });
+r = await call("merge_pull_request", { ...W, pull_request_id: 8 });
+check("a merged PR is refused without a write", [r.isError, r.writes.length, r.text.includes("MERGED")], [true, 0, true]);
+r = await call("merge_pull_request", { ...W, pull_request_id: 9 });
+check("a timeout (555) says to check the PR before retrying", [r.isError, r.writes.length, r.text.includes("timed out"), r.text.includes("get_pull_request")], [true, 1, true, true]);
+r = await call("merge_pull_request", { ...W, pull_request_id: 7, merge_strategy: "force" });
+check("an unknown strategy is refused before any request", noRequest(r), [true, 0]);
+r = await call("merge_pull_request", { ...W, pull_request_id: 404 });
+check("a missing PR errors without a write", [r.isError, r.writes.length], [true, 0]);
+
+process.stdout.write("decline_pull_request:\n");
+r = await call("decline_pull_request", { ...W, pull_request_id: 7, message: "Superseded by #8" });
+check("sends the reason as the only field", r.writes, [{ method: "POST", path: `${T_PATH}/pullrequests/7/decline`, body: { message: "Superseded by #8" } }]);
+check("…and returns the declined PR", r.json?.state, "DECLINED");
+r = await call("decline_pull_request", { ...W, pull_request_id: 7 });
+check("without a message sends no body", r.writes, [{ method: "POST", path: `${T_PATH}/pullrequests/7/decline` }]);
+r = await call("decline_pull_request", { ...W, pull_request_id: 8 });
+check("a merged PR is refused without a write", [r.isError, r.writes.length], [true, 0]);
+r = await call("decline_pull_request", { ...W, pull_request_id: 9 });
+check("a timeout (555) says to check the PR before retrying", [r.isError, r.text.includes("timed out")], [true, true]);
+
+process.stdout.write("pull-request tasks:\n");
+r = await call("create_pull_request_task", { ...W, pull_request_id: 7, content: "do it", comment_id: 3 });
+check("creates a task anchored to a comment", r.writes, [{ method: "POST", path: `${T_PATH}/pullrequests/7/tasks`, body: { content: { raw: "do it" }, comment: { id: 3 } } }]);
+check("…and returns it", [r.json?.id, r.json?.state, r.json?.content, r.json?.comment_id], [13, "UNRESOLVED", "do it", 3]);
+r = await call("create_pull_request_task", { ...W, pull_request_id: 7, content: "do it" });
+check("without a comment id sends only the text", r.writes[0]?.body, { content: { raw: "do it" } });
+r = await call("create_pull_request_task", { ...W, pull_request_id: 7, content: "" });
+check("empty text is refused before any request", noRequest(r), [true, 0]);
+r = await call("set_pull_request_task_state", { ...W, pull_request_id: 7, task_id: 11, state: "RESOLVED" });
+check("resolving an open task sends only the state", r.writes, [{ method: "PUT", path: `${T_PATH}/pullrequests/7/tasks/11`, body: { state: "RESOLVED" } }]);
+check("…and reports it resolved", [r.json?.result, r.json?.task?.state], ["resolved", "RESOLVED"]);
+r = await call("set_pull_request_task_state", { ...W, pull_request_id: 7, task_id: 12, state: "RESOLVED" });
+check("setting the state a task already has sends no write", [r.json?.result, r.writes.length], ["already RESOLVED", 0]);
+r = await call("set_pull_request_task_state", { ...W, pull_request_id: 7, task_id: 12, state: "UNRESOLVED" });
+check("reopening a resolved task", [r.json?.result, r.writes[0]?.body], ["reopened", { state: "UNRESOLVED" }]);
+r = await call("set_pull_request_task_state", { ...W, pull_request_id: 7, task_id: 99, state: "RESOLVED" });
+check("an unknown task errors without a write", [r.isError, r.writes.length], [true, 0]);
+r = await call("set_pull_request_task_state", { ...W, pull_request_id: 7, task_id: 11, state: "DONE" });
+check("a state outside RESOLVED/UNRESOLVED is refused before any request", noRequest(r), [true, 0]);
+
+process.stdout.write("create_branch:\n");
+r = await call("create_branch", { ...W, name: "feature/new", target: H1 });
+check("a full hash is used as it is, with no lookups", [requests.filter((q) => q.method === "GET").length, r.writes], [0, [{ method: "POST", path: `${T_PATH}/refs/branches`, body: { name: "feature/new", target: { hash: H1 } } }]]);
+r = await call("create_branch", { ...W, name: "feature/new", target: "dev" });
+check("a branch name is resolved to its head commit", [r.writes[0]?.body, r.json?.base_commit, r.json?.created_from], [{ name: "feature/new", target: { hash: H2 } }, H2, "dev"]);
+r = await call("create_branch", { ...W, name: "hotfix", target: "v1" });
+check("a tag name is tried after the branch lookup 404s", [requests.filter((q) => q.method === "GET").map((q) => q.path.split("/refs/")[1]), r.writes[0]?.body?.target?.hash], [["branches/v1", "tags/v1"], H2]);
+r = await call("create_branch", { ...W, name: "hotfix", target: "abcd123" });
+check("a short hex string that is no ref is passed on as a hash", r.writes[0]?.body?.target?.hash, "abcd123");
+r = await call("create_branch", { ...W, name: "hotfix", target: "nope" });
+check("an unknown target is refused without a write", [r.isError, r.writes.length, r.text.includes("not a branch, tag, or commit")], [true, 0, true]);
+r = await call("create_branch", { ...W, name: "..", target: H1 });
+check("a '..' branch name is refused before any request", noRequest(r), [true, 0]);
+
+process.stdout.write("create_commit:\n");
+r = await call("create_commit", { ...W, message: "msg", branch: "feature/x", files: { "src/a.js": "const a = 1;\n", "b.txt": "y" } });
+check("sends one multipart POST to .../src with message, branch, and one text field per file", r.writes, [
+  {
+    method: "POST",
+    path: `${T_PATH}/src`,
+    body: { form: [["message", "msg"], ["branch", "feature/x"], ["src/a.js", "const a = 1;\n"], ["b.txt", "y"]], content_type_header: null },
+  },
+]);
+check("…and reads the branch back for the new head", [r.json?.commit, r.json?.files], [H2, ["src/a.js", "b.txt"]]);
+r = await call("create_commit", { ...W, message: "msg", branch: "feature/x", files: { "a.txt": "a" }, parents: [H1] });
+check("a parent goes in after the branch", r.writes[0]?.body?.form?.map((f) => f[0]), ["message", "branch", "parents", "a.txt"]);
+r = await call("create_commit", { ...W, message: "msg", branch: "brand-new", files: { "a.txt": "a" } });
+check("a failed read-back still reports the accepted commit, with a note", [r.isError, r.writes.length, r.json?.commit, typeof r.json?.note], [false, 1, undefined, "string"]);
+for (const [label, files] of [["a '..' path", { "../a.txt": "a" }], ["a root-level `files` name", { files: "a" }], ["a root-level `author` name", { author: "x" }], ["a root-level `message` name", { message: "x" }], ["an absolute path", { "/a.txt": "a" }], ["no files", {}]]) {
+  r = await call("create_commit", { ...W, message: "msg", branch: "feature/x", files });
+  check(`${label} is refused without a write`, [r.isError, r.writes.length], [true, 0]);
+}
+r = await call("create_commit", { ...W, message: "msg", branch: "feature/x", files: { "big.txt": "x".repeat(5 * 1024 * 1024 + 1) } });
+check("over 5 MiB is refused without a write", [r.isError, r.writes.length], [true, 0]);
+r = await call("create_commit", { ...W, message: "msg", files: { "a.txt": "a" } });
+check("a missing branch is refused before any request", noRequest(r), [true, 0]);
+r = await call("create_commit", { ...W, message: "msg", branch: "feature/x", files: { "a.txt": "a" }, parents: ["main"] });
+check("a parent that isn't a hash is refused before any request", noRequest(r), [true, 0]);
+
+process.stdout.write("run_pipeline:\n");
+r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: "main" });
+check("runs the default pipeline of a branch", r.writes, [{ method: "POST", path: `${T_PATH}/pipelines`, body: { target: { type: "pipeline_ref_target", ref_type: "branch", ref_name: "main" } } }]);
+check("…and returns the run with its URL", [r.json?.build_number, r.json?.state, r.json?.url], [44, "PENDING", "https://bitbucket.org/acme/tools/pipelines/results/44"]);
+r = await call("run_pipeline", { ...W, ref_type: "tag", ref_name: "v1", commit: H1, selector_type: "custom", selector_pattern: "deploy-staging", variables: [{ key: "ENV", value: "staging" }, { key: "TOKEN", value: "s3cret", secured: true }] });
+check("pins the commit, names a custom pipeline, and passes variables", r.writes[0]?.body, {
+  target: { type: "pipeline_ref_target", ref_type: "tag", ref_name: "v1", commit: { type: "commit", hash: H1 }, selector: { type: "custom", pattern: "deploy-staging" } },
+  variables: [{ key: "ENV", value: "staging" }, { key: "TOKEN", value: "s3cret", secured: true }],
+});
+check("…and never echoes a variable value back", r.text.includes("s3cret"), false);
+r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: "main", selector_type: "custom" });
+check("a custom selector without a pattern is refused without a write", [r.isError, r.writes.length], [true, 0]);
+r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: "main", selector_pattern: "x" });
+check("a pattern without a selector type is refused without a write", [r.isError, r.writes.length], [true, 0]);
+r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: "main", commit: "main" });
+check("a commit that isn't a hash is refused before any request", noRequest(r), [true, 0]);
+r = await call("run_pipeline", { ...W, ref_type: "bookmark", ref_name: "main" });
+check("a ref type other than branch/tag is refused before any request", noRequest(r), [true, 0]);
+r = await call("run_pipeline", { ...W, ref_type: "branch", ref_name: "main", variables: Array.from({ length: 51 }, (_, i) => ({ key: `V${i}`, value: "x" })) });
+check("51 variables are refused before any request", noRequest(r), [true, 0]);
+
+process.stdout.write("create_pull_request_comment (pending):\n");
+r = await call("create_pull_request_comment", { workspace: "acme", repo: "app", pull_request_id: 42, content: "hi", pending: true });
+check("a pending comment adds only pending: true", [r.writes[0]?.body, r.json?.pending], [{ content: { raw: "hi" }, pending: true }, true]);
+r = await call("create_pull_request_comment", { workspace: "acme", repo: "app", pull_request_id: 42, content: "hi" });
+check("without it the body is unchanged", [r.writes[0]?.body, r.json?.pending], [{ content: { raw: "hi" } }, undefined]);
 
 await client.close();
 if (failures) {

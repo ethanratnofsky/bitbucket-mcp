@@ -35,6 +35,16 @@ const {
   detectImageType,
   buildDownloadName,
   DOWNLOAD_NAME_RE,
+  isSafeCommitPath,
+  isAllowedCommitUpload,
+  buildPullRequestQuery,
+  braceUuid,
+  pipelineRefPath,
+  tailText,
+  compact,
+  commitHash,
+  uuidArg,
+  pipelineRef,
 } = await import("./server.js");
 
 let failures = 0;
@@ -117,10 +127,15 @@ check(
 check("edit comment text (PUT .../42/comments/5)", isWriteAllowed("PUT", `${WS}/42/comments/5`, { content: { raw: "x" } }), true);
 check("resolve thread (POST .../42/comments/5/resolve)", isWriteAllowed("POST", `${WS}/42/comments/5/resolve`), true);
 check("reopen thread (DELETE .../42/comments/5/resolve)", isWriteAllowed("DELETE", `${WS}/42/comments/5/resolve`), true);
+check("merge with no body (POST .../42/merge)", isWriteAllowed("POST", `${WS}/42/merge`), true);
+check("merge, every allowed field", isWriteAllowed("POST", `${WS}/42/merge`, { message: "m", close_source_branch: false, merge_strategy: "squash" }), true);
+check("decline with no body (POST .../42/decline)", isWriteAllowed("POST", `${WS}/42/decline`), true);
+check("decline with a message", isWriteAllowed("POST", `${WS}/42/decline`, { message: "superseded" }), true);
 
 process.stdout.write("write allowlist — REFUSED (the boundary):\n");
-check("merge", isWriteAllowed("POST", `${WS}/42/merge`), false);
-check("decline", isWriteAllowed("POST", `${WS}/42/decline`), false);
+check("merge via GET (wrong method)", isWriteAllowed("GET", `${WS}/42/merge`), false);
+check("merge via PUT (wrong method)", isWriteAllowed("PUT", `${WS}/42/merge`, { message: "m" }), false);
+check("decline via DELETE (wrong method)", isWriteAllowed("DELETE", `${WS}/42/decline`), false);
 check("update PR with no body", isWriteAllowed("PUT", `${WS}/42`), false);
 check("update PR with an empty body", isWriteAllowed("PUT", `${WS}/42`, {}), false);
 check("update PR state (merge via PUT)", isWriteAllowed("PUT", `${WS}/42`, { title: "t", state: "MERGED" }), false);
@@ -148,7 +163,8 @@ check("approve as GET (wrong method)", isWriteAllowed("GET", `${WS}/42/approve`)
 check("non-numeric id", isWriteAllowed("POST", `${WS}/abc/approve`), false);
 check("trailing path past approve", isWriteAllowed("POST", `${WS}/42/approve/extra`), false);
 check("traversal toward merge", isWriteAllowed("POST", `${WS}/42/approve/../merge`), false);
-check("merge approvals (different repo path depth)", isWriteAllowed("POST", "/repositories/ws/repo/pullrequests/42/merge"), false);
+check("merge with a non-numeric PR id", isWriteAllowed("POST", `${WS}/abc/merge`), false);
+check("merge with a trailing path", isWriteAllowed("POST", `${WS}/42/merge/task-status/1`), false);
 check("workspace-level write", isWriteAllowed("POST", "/repositories/acme"), false);
 
 process.stdout.write("write allowlist — REFUSED: paths the URL parser would rewrite:\n");
@@ -268,7 +284,8 @@ let pathReads = 0;
 const allowedLooking = { toString: () => (pathReads++, `${PR42}/approve`) };
 throws("refuses a non-string path even when it reads as an allowed one", () => prepareWrite("POST", allowedLooking));
 check("…without ever stringifying it", pathReads, 0);
-throws("refuses a disallowed write outright", () => prepareWrite("POST", `${PR42}/merge`));
+throws("refuses a disallowed write outright", () => prepareWrite("DELETE", PR42));
+throws("refuses a merge body with a field it may not send", () => prepareWrite("POST", `${PR42}/merge`, { state: "MERGED" }));
 
 process.stdout.write("image upload (POST .../downloads) — allowlist and form rule:\n");
 const DL = "/repositories/acme/some-repo/downloads";
@@ -595,6 +612,206 @@ check(
 const input = [{ id: 1 }, { id: 2, parent_id: 1 }];
 buildCommentThreads(input);
 check("does not mutate its input", input, [{ id: 1 }, { id: 2, parent_id: 1 }]);
+
+// ---------------------------------------------------------------------------
+// Writes added for parity with the Atlassian MCP server's Bitbucket tools.
+// ---------------------------------------------------------------------------
+const REPO = "/repositories/acme/some-repo";
+const HASH = "0123456789abcdef0123456789abcdef01234567";
+
+process.stdout.write("write allowlist — merge / decline bodies:\n");
+check("merge body with type", isWriteAllowed("POST", `${WS}/42/merge`, { type: "pullrequest_merge_parameters", message: "m" }), false);
+check("merge body with state", isWriteAllowed("POST", `${WS}/42/merge`, { state: "MERGED" }), false);
+check("merge body with an unknown strategy", isWriteAllowed("POST", `${WS}/42/merge`, { merge_strategy: "force" }), false);
+check("merge body with a non-boolean close_source_branch", isWriteAllowed("POST", `${WS}/42/merge`, { close_source_branch: "yes" }), false);
+check("merge body with a non-string message", isWriteAllowed("POST", `${WS}/42/merge`, { message: { raw: "m" } }), false);
+check("merge body over 128 KiB", isWriteAllowed("POST", `${WS}/42/merge`, { message: "x".repeat(128 * 1024 + 1) }), false);
+check("merge body that is empty", isWriteAllowed("POST", `${WS}/42/merge`, {}), false);
+check("merge body that is an array", isWriteAllowed("POST", `${WS}/42/merge`, [{ message: "m" }]), false);
+check("merge sent as a form", isWriteAllowed("POST", `${WS}/42/merge`, new FormData()), false);
+check("decline body with an extra field", isWriteAllowed("POST", `${WS}/42/decline`, { message: "m", state: "OPEN" }), false);
+check("decline body without a string message", isWriteAllowed("POST", `${WS}/42/decline`, { message: 5 }), false);
+check("decline body that is empty", isWriteAllowed("POST", `${WS}/42/decline`, {}), false);
+
+process.stdout.write("write allowlist — tasks:\n");
+check("create task", isWriteAllowed("POST", `${WS}/42/tasks`, { content: { raw: "do it" } }), true);
+check("create task anchored to a comment", isWriteAllowed("POST", `${WS}/42/tasks`, { content: { raw: "do it" }, comment: { id: 7 } }), true);
+check("create task with empty text", isWriteAllowed("POST", `${WS}/42/tasks`, { content: { raw: "" } }), false);
+check("create task with no body", isWriteAllowed("POST", `${WS}/42/tasks`), false);
+check("create task with an extra field", isWriteAllowed("POST", `${WS}/42/tasks`, { content: { raw: "x" }, state: "RESOLVED" }), false);
+check("create task with a non-integer comment id", isWriteAllowed("POST", `${WS}/42/tasks`, { content: { raw: "x" }, comment: { id: "7" } }), false);
+check("create task with a comment that has extra fields", isWriteAllowed("POST", `${WS}/42/tasks`, { content: { raw: "x" }, comment: { id: 7, content: {} } }), false);
+check("resolve task", isWriteAllowed("PUT", `${WS}/42/tasks/9`, { state: "RESOLVED" }), true);
+check("reopen task", isWriteAllowed("PUT", `${WS}/42/tasks/9`, { state: "UNRESOLVED" }), true);
+check("edit a task's text", isWriteAllowed("PUT", `${WS}/42/tasks/9`, { content: { raw: "new" } }), false);
+check("task state plus text", isWriteAllowed("PUT", `${WS}/42/tasks/9`, { state: "RESOLVED", content: { raw: "new" } }), false);
+check("task state of the wrong kind", isWriteAllowed("PUT", `${WS}/42/tasks/9`, { state: "DONE" }), false);
+check("task update with no body", isWriteAllowed("PUT", `${WS}/42/tasks/9`), false);
+check("task update with a non-numeric id", isWriteAllowed("PUT", `${WS}/42/tasks/abc`, { state: "RESOLVED" }), false);
+check("delete a task", isWriteAllowed("DELETE", `${WS}/42/tasks/9`), false);
+check("PUT on the tasks collection", isWriteAllowed("PUT", `${WS}/42/tasks`, { state: "RESOLVED" }), false);
+
+process.stdout.write("write allowlist — branches:\n");
+check("create branch", isWriteAllowed("POST", `${REPO}/refs/branches`, { name: "feature/x", target: { hash: HASH } }), true);
+check("create branch with a short hash", isWriteAllowed("POST", `${REPO}/refs/branches`, { name: "x", target: { hash: "abcd123" } }), true);
+check("create branch with a branch name as target", isWriteAllowed("POST", `${REPO}/refs/branches`, { name: "x", target: { hash: "main" } }), false);
+check("create branch with an empty name", isWriteAllowed("POST", `${REPO}/refs/branches`, { name: "", target: { hash: HASH } }), false);
+check("create branch with an extra field", isWriteAllowed("POST", `${REPO}/refs/branches`, { name: "x", target: { hash: HASH }, type: "branch" }), false);
+check("create branch with an extra target field", isWriteAllowed("POST", `${REPO}/refs/branches`, { name: "x", target: { hash: HASH, repository: {} } }), false);
+check("create branch with no body", isWriteAllowed("POST", `${REPO}/refs/branches`), false);
+check("delete a branch", isWriteAllowed("DELETE", `${REPO}/refs/branches/x`), false);
+check("POST to a named branch", isWriteAllowed("POST", `${REPO}/refs/branches/x`, { name: "x", target: { hash: HASH } }), false);
+check("create a tag", isWriteAllowed("POST", `${REPO}/refs/tags`, { name: "x", target: { hash: HASH } }), false);
+
+/**
+ * Build a commit form the way create_commit does.
+ * @param {Record<string, string>} fields - Extra form fields (file paths and/or metadata).
+ * @param {{ message?: string|null, branch?: string|null }} [base] - message/branch; null leaves the field out.
+ * @returns {FormData} the form.
+ */
+const commitForm = (fields, { message = "msg", branch = "feature/x" } = {}) => {
+  const f = new FormData();
+  if (message !== null) f.append("message", message);
+  if (branch !== null) f.append("branch", branch);
+  for (const [k, v] of Object.entries(fields)) f.append(k, v);
+  return f;
+};
+const manyFiles = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`f${i}.txt`, "x"]));
+const withField = (fields, k, v) => {
+  const f = commitForm(fields);
+  f.append(k, v);
+  return f;
+};
+
+process.stdout.write("write allowlist — commits (POST .../src, multipart):\n");
+check("one file", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "src/app.ts": "console.log(1)" })), true);
+check("an empty file", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "empty.txt": "" })), true);
+check("with a parent", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "a.txt": "a", parents: HASH })), true);
+check("two files", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "a.txt": "a", "dir/b.txt": "b" })), true);
+check("a path that merely starts with a reserved word", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "files/readme.md": "x", "branch.txt": "y" })), true);
+check("no files", isWriteAllowed("POST", `${REPO}/src`, commitForm({})), false);
+check("no message", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "a.txt": "a" }, { message: null })), false);
+check("an empty message", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "a.txt": "a" }, { message: "" })), false);
+check("no branch", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "a.txt": "a" }, { branch: null })), false);
+check("a `files` field (which deletes paths)", isWriteAllowed("POST", `${REPO}/src`, commitForm({ files: "a.txt" })), false);
+check("a `files` field next to a real file", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "a.txt": "a", files: "b.txt" })), false);
+check("an `author` override", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "a.txt": "a", author: "Mallory <m@evil.example>" })), false);
+check("a parent that isn't a hash", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "a.txt": "a", parents: "main" })), false);
+check("a '..' path", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "../a.txt": "a" })), false);
+check("a '.' segment", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "a/./b.txt": "a" })), false);
+check("an absolute path", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "/etc/a.txt": "a" })), false);
+check("a backslash path", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "a\\b.txt": "a" })), false);
+check("a trailing-slash path", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "dir/": "a" })), false);
+check("a file part (binary upload)", isWriteAllowed("POST", `${REPO}/src`, (() => { const f = commitForm({}); f.append("a.bin", new Blob([new Uint8Array([1, 2])]), "a.bin"); return f; })()), false);
+check("a duplicate field", isWriteAllowed("POST", `${REPO}/src`, withField({ "a.txt": "a" }, "a.txt", "again")), false);
+check("a duplicate message", isWriteAllowed("POST", `${REPO}/src`, withField({ "a.txt": "a" }, "message", "again")), false);
+check("101 files", isWriteAllowed("POST", `${REPO}/src`, commitForm(manyFiles(101))), false);
+check("100 files", isWriteAllowed("POST", `${REPO}/src`, commitForm(manyFiles(100))), true);
+check("contents over 5 MiB", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "big.txt": "x".repeat(5 * 1024 * 1024 + 1) })), false);
+check("contents of exactly 5 MiB", isWriteAllowed("POST", `${REPO}/src`, commitForm({ "big.txt": "x".repeat(5 * 1024 * 1024) })), true);
+check("a JSON body to /src", isWriteAllowed("POST", `${REPO}/src`, { message: "m", branch: "b" }), false);
+check("a commit form sent to a JSON endpoint", isWriteAllowed("POST", `${WS}/42/comments`, commitForm({ "a.txt": "a" })), false);
+check("a commit form sent to /downloads", isWriteAllowed("POST", `${REPO}/downloads`, commitForm({ "a.txt": "a" })), false);
+check("a download form sent to /src", isWriteAllowed("POST", `${REPO}/src`, (() => { const f = new FormData(); f.append("files", new Blob([new Uint8Array([1])], { type: "image/png" }), "x.png"); return f; })()), false);
+check("PUT on /src", isWriteAllowed("PUT", `${REPO}/src`, commitForm({ "a.txt": "a" })), false);
+check("POST to a path under /src", isWriteAllowed("POST", `${REPO}/src/main/a.txt`, commitForm({ "a.txt": "a" })), false);
+
+process.stdout.write("isSafeCommitPath / isAllowedCommitUpload (pure):\n");
+check("a nested path", isSafeCommitPath("src/a/b.txt"), true);
+check("a dotfile", isSafeCommitPath(".github/workflows/ci.yml"), true);
+check("a path with a space", isSafeCommitPath("docs/my file.md"), true);
+check("a reserved name at the root", ["message", "branch", "parents", "author", "files"].map(isSafeCommitPath), [false, false, false, false, false]);
+check("a reserved name in a directory", isSafeCommitPath("docs/message"), true);
+check("an empty path", isSafeCommitPath(""), false);
+check("a doubled slash", isSafeCommitPath("a//b"), false);
+check("a control character", isSafeCommitPath("a\u0000b"), false);
+check("a newline", isSafeCommitPath("a\nb"), false);
+check("a path over 1024 characters", isSafeCommitPath("a".repeat(1025)), false);
+check("a non-string", isSafeCommitPath(7), false);
+check("not a FormData", isAllowedCommitUpload({ message: "m" }), false);
+
+process.stdout.write("write allowlist — pipelines (POST .../pipelines):\n");
+const RUN = { target: { type: "pipeline_ref_target", ref_type: "branch", ref_name: "main" } };
+const runWith = (patch) => ({ target: { ...RUN.target, ...patch } });
+const PIPES = `${REPO}/pipelines`;
+check("run on a branch", isWriteAllowed("POST", PIPES, RUN), true);
+check("run on a tag", isWriteAllowed("POST", PIPES, runWith({ ref_type: "tag", ref_name: "v1" })), true);
+check(
+  "run a custom pipeline at a commit with variables",
+  isWriteAllowed("POST", PIPES, {
+    target: { ...RUN.target, commit: { type: "commit", hash: HASH }, selector: { type: "custom", pattern: "deploy-staging" } },
+    variables: [{ key: "ENV", value: "staging" }, { key: "TOKEN", value: "s", secured: true }],
+  }),
+  true
+);
+check("a pull-requests selector", isWriteAllowed("POST", PIPES, runWith({ selector: { type: "pull-requests", pattern: "**" } })), true);
+check("no body", isWriteAllowed("POST", PIPES), false);
+check("no target", isWriteAllowed("POST", PIPES, { variables: [] }), false);
+check("a target of the wrong type", isWriteAllowed("POST", PIPES, runWith({ type: "pipeline_pullrequest_target" })), false);
+check("an unknown ref_type", isWriteAllowed("POST", PIPES, runWith({ ref_type: "bookmark" })), false);
+check("an empty ref_name", isWriteAllowed("POST", PIPES, runWith({ ref_name: "" })), false);
+check("an extra body field", isWriteAllowed("POST", PIPES, { ...RUN, configuration: "image: x" }), false);
+check("an extra target field (inline YAML)", isWriteAllowed("POST", PIPES, runWith({ config: "script: [make]" })), false);
+check("a commit that isn't a hash", isWriteAllowed("POST", PIPES, runWith({ commit: { type: "commit", hash: "main" } })), false);
+check("a commit with an extra field", isWriteAllowed("POST", PIPES, runWith({ commit: { type: "commit", hash: HASH, repository: {} } })), false);
+check("an unknown selector type", isWriteAllowed("POST", PIPES, runWith({ selector: { type: "everything", pattern: "x" } })), false);
+check("a variable without a key", isWriteAllowed("POST", PIPES, { ...RUN, variables: [{ value: "x" }] }), false);
+check("a variable with a non-string value", isWriteAllowed("POST", PIPES, { ...RUN, variables: [{ key: "A", value: 1 }] }), false);
+check("a variable with an extra field", isWriteAllowed("POST", PIPES, { ...RUN, variables: [{ key: "A", value: "1", uuid: "{x}" }] }), false);
+check("variables that aren't a list", isWriteAllowed("POST", PIPES, { ...RUN, variables: { A: "1" } }), false);
+check("51 variables", isWriteAllowed("POST", PIPES, { ...RUN, variables: Array.from({ length: 51 }, (_, i) => ({ key: `V${i}`, value: "x" })) }), false);
+check("stop a pipeline", isWriteAllowed("POST", `${PIPES}/${encodeURIComponent("{aaaaaaaa-0000-0000-0000-000000000001}")}/stopPipeline`), false);
+check("pipeline settings", isWriteAllowed("PUT", `${REPO}/pipelines_config`, { enabled: true }), false);
+check("a pipeline variable (settings)", isWriteAllowed("POST", `${REPO}/pipelines_config/variables`, { key: "A", value: "1" }), false);
+check("PUT on /pipelines", isWriteAllowed("PUT", PIPES, RUN), false);
+check("delete a pipeline", isWriteAllowed("DELETE", PIPES), false);
+
+process.stdout.write("prepareWrite — the new writes send exactly what was checked:\n");
+check("merge body", prepareWrite("POST", `${PR42}/merge`, { close_source_branch: false, merge_strategy: "squash" }).json, '{"close_source_branch":false,"merge_strategy":"squash"}');
+check("a bodiless decline sends no JSON", prepareWrite("POST", `${PR42}/decline`).json, undefined);
+check(
+  "a commit form is copied, not shared",
+  (() => {
+    const f = commitForm({ "a.txt": "a" });
+    const out = prepareWrite("POST", `${REPO}/src`, f);
+    f.append("files", "a.txt");
+    return [...out.form.keys()];
+  })(),
+  ["message", "branch", "a.txt"]
+);
+const evilToJSON = Object.assign(Object.create({ toJSON: () => ({ name: "x", target: { hash: "main" }, extra: 1 }) }), { name: "x", target: { hash: HASH } });
+throws("a branch body whose toJSON changes it is refused", () => prepareWrite("POST", `${REPO}/refs/branches`, evilToJSON));
+
+process.stdout.write("buildPullRequestQuery:\n");
+const U1 = "{aaaaaaaa-0000-0000-0000-000000000001}";
+const U1_BARE = "aaaaaaaa-0000-0000-0000-000000000001";
+check("no filters → empty", buildPullRequestQuery({}), "");
+check(
+  "every filter, ANDed",
+  buildPullRequestQuery({ author_uuid: U1_BARE, reviewer_uuid: U1, title_contains: "PROJ-1", source_branch: "feature/x", destination_branch: "main", draft: false }),
+  `author.uuid="${U1}" AND reviewers.uuid="${U1}" AND title ~ "PROJ-1" AND source.branch.name="feature/x" AND destination.branch.name="main" AND draft=false`
+);
+check("draft true", buildPullRequestQuery({ draft: true }), "draft=true");
+check("quotes and backslashes in text are escaped", buildPullRequestQuery({ title_contains: 'say "hi" \\ bye' }), 'title ~ "say \\"hi\\" \\\\ bye"');
+throws("a bad uuid is refused", () => buildPullRequestQuery({ author_uuid: "not-a-uuid" }));
+
+process.stdout.write("id helpers and input schemas:\n");
+check("braceUuid adds braces", braceUuid(U1_BARE), U1);
+check("braceUuid keeps braces", braceUuid(U1), U1);
+check("pipelineRefPath keeps a build number", pipelineRefPath("123"), "123");
+check("pipelineRefPath braces a uuid", pipelineRefPath(U1_BARE), U1);
+check("commitHash accepts short and full", [commitHash.safeParse("abcd").success, commitHash.safeParse(HASH).success], [true, true]);
+check("commitHash rejects a branch, a slash, a traversal", ["main", "abc/def", "../x", "abc"].map((v) => commitHash.safeParse(v).success), [false, false, false, false]);
+check("uuidArg accepts both forms", [uuidArg.safeParse(U1).success, uuidArg.safeParse(U1_BARE).success], [true, true]);
+check("uuidArg rejects junk", [uuidArg.safeParse("nope").success, uuidArg.safeParse(`${U1}/x`).success], [false, false]);
+check("pipelineRef accepts a number and a uuid", [pipelineRef.safeParse("42").success, pipelineRef.safeParse(U1).success], [true, true]);
+check("pipelineRef rejects a path", [pipelineRef.safeParse("../x").success, pipelineRef.safeParse("42/steps").success, pipelineRef.safeParse("").success], [false, false, false]);
+
+process.stdout.write("tailText / compact:\n");
+check("a short log is returned whole", tailText("a\nb\n", 100), { text: "a\nb\n", truncated: false, total_chars: 4 });
+check("a long log keeps its end, from a whole line", tailText("line1\nline2\nline3\nline4", 14), { text: "line3\nline4", truncated: true, total_chars: 23 });
+check("compact drops links and avatars at any depth", compact({ a: 1, links: { x: 1 }, u: { avatar: "a", name: "n", links: {} }, l: [{ links: 1, k: 2 }] }), { a: 1, u: { name: "n" }, l: [{ k: 2 }] });
+check("compact leaves scalars alone", [compact(null), compact("s"), compact(3)], [null, "s", 3]);
 
 if (failures) {
   process.stderr.write(`\n${failures} test(s) FAILED.\n`);

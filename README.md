@@ -2,6 +2,8 @@
 
 A Bitbucket Cloud MCP server you run yourself. It gives Claude Code and Claude Desktop a set of **read** tools (pull requests, diffs, repositories, branches, files, PR templates, workspace members, comment threads) plus a small, audited set of **pull-request write** tools: comment (general, inline, **multi-line**, **@-mention**, or **reply**), **edit your own comments**, **resolve / reopen comment threads**, take a review action (approve / request changes / withdraw), create a pull request, and **update a pull request** (title, description, reviewers, draft ↔ ready, destination branch). It can also **upload a screenshot** to the repository's Downloads so you can embed it in a PR description without committing it.
 
+Since 2.4.0 it also covers every Bitbucket tool of the Atlassian MCP server: **merge** and **decline** a PR, PR **tasks**, **mergeability** checks, **create a branch**, **create a commit** from text files, **commits**, code-insights **reports**, **default reviewers**, workspace-wide and "my" PR searches, **Pipelines** (list, inspect, logs, test reports, **run**), and **environments / deployments**. See [Tools](#tools). Each new write is limited to the exact body its tool sends.
+
 ## Why this exists / capability boundary
 
 This is the "build it yourself" option, so the capability boundary lives in code rather than only in a token scope. Verify each claim by reading `server.js` (no build step):
@@ -22,8 +24,15 @@ This is the "build it yourself" option, so the capability boundary lives in code
   | `POST` | `.../pullrequests/{id}/request-changes` | request changes |
   | `DELETE` | `.../pullrequests/{id}/request-changes` | withdraw request-changes |
   | `POST` | `.../downloads` | upload **one** image (PNG, JPEG, GIF, or WebP; at most 10 MiB, multipart field `files`) whose name carries a UTC timestamp and random prefix — see [`upload_pull_request_image`](#upload_pull_request_image--screenshots-in-a-pr-description) |
+  | `POST` | `.../pullrequests/{id}/merge` | merge — body absent, or **only** `message`, `close_source_branch`, `merge_strategy` (one of the six Bitbucket strategies) |
+  | `POST` | `.../pullrequests/{id}/decline` | decline — body absent, or **only** `message` |
+  | `POST` | `.../pullrequests/{id}/tasks` | create a task — body is `content: { raw }` and optionally `comment: { id }` |
+  | `PUT` | `.../pullrequests/{id}/tasks/{tid}` | resolve / reopen a task — body is exactly `{ state: "RESOLVED" \| "UNRESOLVED" }` |
+  | `POST` | `.../refs/branches` | create a branch — body is exactly `{ name, target: { hash } }` |
+  | `POST` | `.../src` | create **one** commit — multipart with `message`, `branch`, an optional single `parents` hash, and 1–100 text fields named by repo path (at most 5 MiB in total). Never a `files` field (deletes), an `author` override, a file part, or a duplicate field |
+  | `POST` | `.../pipelines` | run a pipeline — body is a `pipeline_ref_target` (branch or tag, optional commit and selector) plus at most 50 variables |
 
-  Inline, multi-line, @-mention, and reply comments all use that single comments `POST` — they add request-body fields, not new endpoints — so the write boundary stays exactly these eleven. A multipart body matches only the downloads entry, and the downloads entry matches only a multipart body, so a form can't ride on a JSON endpoint.
+  Inline, multi-line, @-mention, reply, and pending comments all use that single comments `POST` — they add request-body fields, not new endpoints — so the write boundary stays exactly these eighteen. A multipart body matches only the two multipart entries (`.../downloads`, `.../src`), and each of those matches only its own form shape, so a form can't ride on a JSON endpoint or on the other form's endpoint.
 
 - **PUT bodies are field- and type-allowlisted too.** Bitbucket's update-PR endpoint accepts the whole pull-request document, so the path alone isn't a tight enough boundary. `bbWrite()` refuses an update whose body carries any other field — `state`, `source`, `close_source_branch`, `merge_commit`, … — or an allowed field of the wrong type:
   - `title` and `description` must be strings and `draft` a boolean.
@@ -31,7 +40,7 @@ This is the "build it yourself" option, so the capability boundary lives in code
   - `destination` must be exactly `{ branch: { name } }`, never a different repository or commit.
 
   A comment edit may carry only `{ content: { raw: <string> } }`, so it can't re-anchor or re-parent a comment.
-- **What it deliberately cannot do.** There is **no** path that can **merge, decline, delete a PR or a comment, change a PR's source branch / state / close-source-branch setting, delete or create branches, delete or replace a download, delete a repository, or change settings**. Those endpoints and fields are not in the allowlist, so `bbWrite()` rejects them even if a future code change or a malicious prompt tries to construct the request. The allowlist patterns are anchored and the PR and comment id segments are constrained to digits. The workspace/repo segments can't escape their place in the path:
+- **What it deliberately cannot do.** There is **no** path that can **delete a PR, a comment, a branch, a file, a task, or a download; change a PR's source branch or state through the update endpoint; replace a download; stop a pipeline; delete a repository; or change repository, workspace, or pipeline settings**. Those endpoints and fields are not in the allowlist, so `bbWrite()` rejects them even if a future code change or a malicious prompt tries to construct the request. The allowlist patterns are anchored and the PR and comment id segments are constrained to digits. The workspace/repo segments can't escape their place in the path:
   - **A slash, a `%` escape (single- or double-encoded), or any character outside `[A-Za-z0-9._-]`** (other than the braces of a `{uuid}`, which both layers accept) is refused at **two** layers:
     - the `slug` input schema;
     - the allowlist's own segment pattern, which admits only those characters or a UUID percent-encoded in braces (`%7B…%7D`).
@@ -42,17 +51,19 @@ This is the "build it yourself" option, so the capability boundary lives in code
   - **A `.` / `..` dot segment** is blocked at two layers. The `slug` input schema rejects it, and `bbWrite()` refuses any path the URL parser would rewrite (collapsed `.`/`..` segments, their `%2e` forms, backslashes) or that contains an encoded `/`, `\`, or `.`. Percent-encoding and the segment pattern do *not* stop dot segments: `encodeURIComponent("..")` is `..`, and dots are legal slug characters.
   - **`slug` and the allowlist accept the same characters,** the ones Bitbucket issues: letters, digits, `.`, `_`, `-`, or a brace-wrapped UUID. So no backslash, space, `;`, `@`, or query character reaches a path. The only `%` escapes that can are the `%7B` / `%7D` around an encoded UUID. The allowlist enforces this itself instead of trusting the input check.
 
-  So the path that was checked is exactly the path that is sent, and it can't be redirected to a different sub-resource like `/merge` or to another endpoint entirely. The body that was checked is likewise exactly the JSON that is sent, because `bbWrite()` serializes first and validates the parsed result. It also requires the path to be a primitive string, so it can't stringify differently when the URL is built.
+  So the path that was checked is exactly the path that is sent, and it can't be redirected to a sub-resource that isn't on the list or to another endpoint entirely. The body that was checked is likewise exactly the JSON that is sent, because `bbWrite()` serializes first and validates the parsed result. It also requires the path to be a primitive string, so it can't stringify differently when the URL is built.
 - **No emoji reactions.** Bitbucket Cloud's public REST API has no endpoint for reacting to comments (only Bitbucket Data Center has one), so this server can't add reactions. It deliberately doesn't use the undocumented endpoint the Bitbucket web UI calls: that's unsupported, can change without notice, and would sit outside the allowlist design.
 - **The boundary is tested.** `npm test` runs three suites, none of which touch the network:
-  - `test.mjs` asserts the allowlist permits the eleven writes above. It refuses merge, decline, delete, wrong-method, traversal, dot-segment, and encoded-separator attempts, plus `PUT` bodies with an extra field or a field of the wrong type, and uploads that aren't one uniquely-named image (wrong name, type, size, field, or file count; a form sent to a JSON endpoint). It also checks that what's validated is exactly what's sent (`prepareWrite`). It tests `isCanonicalPath` on its own, so its job stays covered even if the allowlist pattern changes. That job is dot segments, backslashes, `%2F` / `%5C` / `%2E`, a query or fragment, and any raw character the URL parser would rewrite (a space, brace, double quote, tab, non-ASCII). It does *not* refuse what the parser leaves alone: other percent-escapes (`%252F`, `%3B`) and raw characters like `'` `!` `*` `(` `)` `~` `;` `@`. Percent-encoding leaves `' ! * ( ) ~` as they are, so only `slug` and the segment pattern stop those. And it tests `findFieldWithoutRule`, the helper behind the startup check that every sendable PR field has a type rule.
+  - `test.mjs` asserts the allowlist permits the eighteen writes above, each only with its exact body shape (merge, decline, task, branch, commit, and pipeline bodies with an extra or mistyped field are refused, as are commit forms with a `files` or `author` field, a binary part, a bad path, or too much content). It refuses delete, wrong-method, traversal, dot-segment, and encoded-separator attempts, plus `PUT` bodies with an extra field or a field of the wrong type, and uploads that aren't one uniquely-named image (wrong name, type, size, field, or file count; a form sent to a JSON endpoint). It also checks that what's validated is exactly what's sent (`prepareWrite`). It tests `isCanonicalPath` on its own, so its job stays covered even if the allowlist pattern changes. That job is dot segments, backslashes, `%2F` / `%5C` / `%2E`, a query or fragment, and any raw character the URL parser would rewrite (a space, brace, double quote, tab, non-ASCII). It does *not* refuse what the parser leaves alone: other percent-escapes (`%252F`, `%3B`) and raw characters like `'` `!` `*` `(` `)` `~` `;` `@`. Percent-encoding leaves `' ! * ( ) ~` as they are, so only `slug` and the segment pattern stop those. And it tests `findFieldWithoutRule`, the helper behind the startup check that every sendable PR field has a type rule.
   - `test-tools.mjs` confirms every tool registers with a valid schema, that only the write tools drop the `readOnlyHint` annotation, and that every tool's `workspace`/`repo` input enforces the slug rule.
-  - `test-handlers.mjs` calls the PR-update, comment-thread, and image-upload tools through an MCP client against a fake Bitbucket. It asserts the exact requests each one sends, and that refused and no-op calls send no write at all.
+  - `test-handlers.mjs` calls the PR-update, comment-thread, image-upload, and every Atlassian-parity tool through an MCP client against a fake Bitbucket. It asserts the exact requests each one sends, and that refused and no-op calls send no write at all.
 - **Pinned dependencies.** Only `@modelcontextprotocol/sdk` and `zod`, both pinned to exact versions. Install once and run your reviewed copy.
 - **Credentials stay local.** Read from the environment, used only for the `Authorization` header, never logged or sent elsewhere.
 - **Robust by default.** Every request has a timeout (`BITBUCKET_TIMEOUT_MS`, default 30s) so a stalled connection can't hang the server. Reads (`GET`) retry with backoff on `429`/`502`/`503`/`504`, honoring `Retry-After`; writes are **never** auto-retried (a retried `POST` could double-post a comment or PR). List/comment reads auto-paginate up to a bounded number of pages and report `has_more`.
 
-The token's `pullrequest` write scope (required by Bitbucket to review, create, or update a PR) would, in general, also permit merge and decline — but this server is the boundary: it exposes only the eleven writes above, never merge, decline, or delete, even when prompted to. The same holds for the optional `write:repository:bitbucket` scope that the image upload needs. Bitbucket lets that scope push code and delete downloads, but this server only uploads new, uniquely-named images.
+The token's `pullrequest` write scope (required by Bitbucket to review, create, update, merge, or decline a PR) permits more than this server sends: it exposes only the eighteen writes above, never a delete, even when prompted to. The same holds for the optional `write:repository:bitbucket` scope that the image upload, `create_branch`, and `create_commit` need. Bitbucket lets that scope delete branches, push arbitrary code, and delete downloads, but this server only uploads new, uniquely-named images, creates a branch from a commit, and makes one text-file commit at a time. And `write:pipeline:bitbucket` (for `run_pipeline`) can also stop pipelines and edit pipeline settings, which this server never does.
+
+**Merge, decline, `create_commit`, and `run_pipeline` change shared state and cannot be undone from here.** `merge_pull_request` and `decline_pull_request` carry `destructiveHint`, so MCP clients that honour it will ask first; `run_pipeline` can run a deployment. Leave the matching scopes off the token if you don't want an agent to be able to do them.
 
 ## Prerequisites
 
@@ -80,10 +91,18 @@ read:workspace:bitbucket
 write:pullrequest:bitbucket
 ```
 
-**Optional: image upload.** Add this scope only if you want `upload_pull_request_image`. Without it, that tool returns 403 and everything else still works:
+**Optional: image upload, branches, and commits.** Add this scope only if you want `upload_pull_request_image`, `create_branch`, or `create_commit`. Without it, those tools return 403 and everything else still works:
 
 ```
 write:repository:bitbucket
+```
+
+**Optional: Pipelines, deployments, and "my" searches.** Each is its own scope; add what you use:
+
+```
+read:pipeline:bitbucket     # list_pipelines, get_pipeline*, list_pipeline_steps, step log / test reports, environments, deployments
+write:pipeline:bitbucket    # run_pipeline
+read:account:bitbucket      # list_workspaces, list_my_pull_requests, list_my_review_requests, get_default_reviewers (exclude_current_user)
 ```
 
 What each scope covers in this server:
@@ -93,8 +112,15 @@ What each scope covers in this server:
 | `read:pullrequest:bitbucket` | `list_pull_requests`, `get_pull_request`, `get_pull_request_comments`, the PR `diff`/`diffstat` endpoints, and — per Atlassian's scope list — `create_pull_request_comment`, `update_pull_request_comment`, and `resolve_pull_request_comment` |
 | `read:repository:bitbucket` | `get_file`, `list_directory`, `get_pull_request_template`, `list_repositories`, `list_branches`, repo lookups, **and the diff/diffstat 302 redirect target** — the diff tool 403s on the redirect without it, *even with* the PR scope |
 | `read:workspace:bitbucket` | `list_workspace_members` (look up account_ids to @-mention or add as reviewers) |
-| `write:pullrequest:bitbucket` | `review_pull_request` (approve / request-changes / withdraw), `create_pull_request`, and `update_pull_request` |
-| `write:repository:bitbucket` | `upload_pull_request_image` (the Downloads `POST`). Its name-is-free check and the repo lookup use `read:repository:bitbucket` |
+| `write:pullrequest:bitbucket` | `review_pull_request` (approve / request-changes / withdraw), `create_pull_request`, `update_pull_request`, `merge_pull_request`, `decline_pull_request`, `create_pull_request_task`, and `set_pull_request_task_state` |
+| `write:repository:bitbucket` | `upload_pull_request_image` (the Downloads `POST`), `create_branch`, and `create_commit`. Their lookups (name-is-free check, repo and branch reads) use `read:repository:bitbucket` |
+| `read:repository:bitbucket` (also) | `get_repository`, `get_branch`, `list_commits`, `get_commit`, `list_commit_reports`, `get_commit_report`, `list_commit_report_annotations` |
+| `read:pullrequest:bitbucket` (also) | `list_pull_request_tasks`, `get_pull_request_mergeability`, `get_default_reviewers`, `list_commit_pull_requests`, `list_workspace_pull_requests`, `list_my_pull_requests`, `list_my_review_requests` |
+| `read:pipeline:bitbucket` | `list_pipelines`, `get_pipeline`, `list_pipeline_steps`, `get_pipeline_step`, `get_pipeline_step_log`, `get_pipeline_step_test_report`, `list_pipeline_step_test_cases`, `list_environments`, `get_environment`, `list_deployments`, `get_deployment` |
+| `write:pipeline:bitbucket` | `run_pipeline` |
+| `read:account:bitbucket` | `list_workspaces`, `list_my_pull_requests`, `list_my_review_requests`, and `get_default_reviewers` with `exclude_current_user` (they call `GET /user` or `GET /user/workspaces`) |
+
+The scope names for the new tools come from Bitbucket's published OpenAPI spec (tasks and mergeability are listed under the pull-request scope; deployments and environments under the pipeline scope). They have not been exercised against a live token yet, so if a call 403s, compare the error with Atlassian's scope list.
 
 Notes:
 
