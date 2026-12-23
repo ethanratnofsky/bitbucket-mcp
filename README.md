@@ -177,7 +177,7 @@ Fully quit and relaunch Claude Desktop (config changes load only on a full resta
 | --- | --- | --- |
 | `list_pull_requests` | read | List PRs for a repo (defaults to OPEN); optional BBQL `q` filter |
 | `get_pull_request` | read | Details for one PR — description, reviewers (`display_name`, `account_id`, `uuid`), per-reviewer approval state |
-| `get_pull_request_comments` | read | Comments on a PR (general + inline), flat or grouped into threads (`threaded: true`) |
+| `get_pull_request_comments` | read | Comments on a PR (general + inline), flat or grouped into threads (`threaded: true`), oldest or newest first (`newest_first: true`) |
 | `get_pull_request_diff` | read | Comprehensive diff: per-file summary + raw unified diff (scopable, truncating) |
 | `get_pull_request_template` | read | Find and return a repo's PR template, if any |
 | `list_repositories` | read | Repos in a workspace, optional name filter |
@@ -317,7 +317,7 @@ One tool, several modes (it always uses the single comments `POST`):
 
 ### Working with comment threads
 
-- **See threads** — `get_pull_request_comments` with `threaded: true` returns each top-level comment with its replies nested under `replies`, plus `resolved` / `resolved_by` on resolved threads. If `has_more` is true, some replies fell outside `limit`; a reply whose parent wasn't fetched is shown as its own root with `parent_not_fetched: true`. In both the flat and threaded views, a comment that pagination returns twice is shown and counted once.
+- **See threads** — `get_pull_request_comments` with `threaded: true` returns each top-level comment with its replies nested under `replies`, plus `resolved` / `resolved_by` on resolved threads. If `has_more` is true, some replies fell outside `limit`; a reply whose parent wasn't fetched is shown as its own root with `parent_not_fetched: true`. In both the flat and threaded views, a comment that pagination returns twice is shown and counted once. Comments come oldest first, and one call returns at most 100, so on a long PR pass `newest_first: true` to see the latest.
 - **Reply in a thread** — `create_pull_request_comment` with `parent_id` (any comment in the thread).
 - **Edit a comment** — `update_pull_request_comment` with `comment_id` and the new `content`. The text is replaced entirely; the comment keeps its file/line anchor and its place in the thread. Bitbucket only lets you edit your own comments (anyone else's returns 403).
 - **Resolve / reopen** — `resolve_pull_request_comment` with `comment_id` and `action: "resolve" | "reopen"`. Bitbucket resolves whole threads through the **top-level** comment; pass a reply's id and the tool refuses before writing and tells you the top-level comment's id. Resolving an already-resolved thread (or reopening an open one) reports that and changes nothing.

@@ -1843,29 +1843,33 @@ server.registerTool(
     description:
       "List comments on a pull request (general and inline). Each comment includes its 'id' (use it as 'parent_id' on create_pull_request_comment to reply, or as 'comment_id' to edit or resolve) and, for replies, 'parent_id'. " +
       "Set 'threaded' true to get them grouped into threads instead: each top-level comment with its replies nested under 'replies' — the top-level comment's id is the one resolve_pull_request_comment takes. " +
-      "'resolved' marks a resolved thread.",
+      "'resolved' marks a resolved thread. " +
+      `Comments come oldest first, so on a PR with more than ${MAX_LIMIT} the latest are cut off: set 'newest_first' true to get those instead.`,
     inputSchema: {
       workspace: slug,
       repo: slug,
       pull_request_id: z.number().int(),
       limit: z.number().int().optional().describe(`Max comments to fetch (1-${MAX_LIMIT}, default ${DEFAULT_LIMIT}); the server auto-paginates to reach it`),
+      newest_first: z.boolean().optional().describe("Fetch and list the newest comments first, so 'limit' cuts off the oldest. With 'threaded', the threads are listed newest first and the replies in each stay in reading order. Default false: oldest first."),
       threaded: z.boolean().optional().describe("Group comments into threads (replies nested under their top-level comment). Default false: a flat list."),
     },
     annotations: READ_ONLY_TOOL,
   },
-  wrap(async ({ workspace, repo, pull_request_id, limit, threaded }) => {
+  wrap(async ({ workspace, repo, pull_request_id, limit, threaded, newest_first }) => {
     const { values, has_more } = await bbGetAll(`/repositories/${enc(workspace)}/${enc(repo)}/pullrequests/${pull_request_id}/comments`, {
+      params: newest_first ? { sort: "-created_on" } : {},
       limit: clampLimit(limit),
     });
     // Dedupe once, before counting, so `count` and both views agree.
     const comments = uniqueById(values).map(commentSummary);
     if (!threaded) return ok({ count: comments.length, has_more, comments });
-    const threads = buildCommentThreads(comments);
+    // buildCommentThreads wants oldest first, so replies read top to bottom either way.
+    const threads = newest_first ? buildCommentThreads([...comments].reverse()).reverse() : buildCommentThreads(comments);
     return ok({
       count: comments.length,
       thread_count: threads.length,
       has_more,
-      ...(has_more ? { note: `Only the first ${comments.length} comments were fetched, so some threads may be missing replies. Raise 'limit' (max ${MAX_LIMIT}) to see more.` } : {}),
+      ...(has_more ? { note: `Only the ${newest_first ? "newest" : "first"} ${comments.length} comments were fetched, so some threads may be missing replies. Raise 'limit' (max ${MAX_LIMIT}) to see more.` } : {}),
       threads,
     });
   })

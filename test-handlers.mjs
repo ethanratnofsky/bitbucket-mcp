@@ -295,6 +295,13 @@ globalThis.fetch = async (url, init = {}) => {
     }
   }
   if (p === "/42/comments" && method === "GET") return reply(200, { values: [1, 2, 3, 4].map((id) => comments[id]) });
+  // PR 46: honors `sort` and `pagelen`, as Bitbucket does. Comment 3 is a separate root between two replies to 1.
+  if (p === "/46/comments" && method === "GET") {
+    const query = new URL(url).searchParams;
+    const ids = query.get("sort") === "-created_on" ? [4, 3, 2, 1] : [1, 2, 3, 4];
+    const size = Number(query.get("pagelen"));
+    return reply(200, { values: ids.slice(0, size).map((id) => comments[id]), ...(ids.length > size ? { next: `${url}&page=2` } : {}) });
+  }
   // PR 45: a listing that repeats comment 2, as a page boundary shifting under new comments could.
   if (p === "/45/comments" && method === "GET") return reply(200, { values: [1, 2, 2, 4].map((id) => comments[id]) });
   if ((m = p.match(/^\/42\/comments\/(\d+)$/))) {
@@ -424,6 +431,16 @@ check("a listing that repeats a comment id doesn't crash, and keeps it once", [r
 check("…and the threaded count counts it once", r.json?.count, 3);
 r = await call("get_pull_request_comments", { ...BASE, pull_request_id: 45 });
 check("the flat view drops the repeat too, and counts it once", [r.json?.count, r.json?.comments?.map((c) => c.id)], [3, [1, 2, 4]]);
+
+process.stdout.write("get_pull_request_comments (newest_first):\n");
+r = await call("get_pull_request_comments", { ...BASE, pull_request_id: 46, limit: 2 });
+check("by default the limit keeps the oldest", [r.json?.has_more, r.json?.comments?.map((c) => c.id)], [true, [1, 2]]);
+r = await call("get_pull_request_comments", { ...BASE, pull_request_id: 46, limit: 2, newest_first: true });
+check("newest_first makes the limit keep the newest", [r.json?.has_more, r.json?.comments?.map((c) => c.id)], [true, [4, 3]]);
+r = await call("get_pull_request_comments", { ...BASE, pull_request_id: 46, newest_first: true, threaded: true });
+check("threads come newest first, with replies still nested", r.json?.threads?.map((t) => [t.id, t.replies?.map((x) => [x.id, x.replies?.map((y) => y.id)])]), [[3, undefined], [1, [[2, [4]]]]]);
+r = await call("get_pull_request_comments", { ...BASE, pull_request_id: 46, limit: 2, newest_first: true, threaded: true });
+check("a reply whose parent was cut off says so, and so does the note", [r.json?.threads?.map((t) => [t.id, t.parent_not_fetched]), r.json?.note?.startsWith("Only the newest 2 comments")], [[[4, true], [3, undefined]], true]);
 
 process.stdout.write("get_pull_request:\n");
 r = await call("get_pull_request", { ...BASE });
